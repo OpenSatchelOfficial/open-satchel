@@ -16,7 +16,7 @@
 //! expired license simply reverts the displayed edition to
 //! "Public Edition" and the software keeps working under AGPL-3.0.
 //!
-//! License IDs follow `OS-{NP|SM|MID|LG}-XXXX-XXXX-XXXX-XXXX`. Current
+//! License IDs follow `OS-{NP|TM|BZ|SM|MID|LG}-XXXX-XXXX-XXXX-XXXX`. Current
 //! Paddle-issued tokens store this ID in the JWT `jti` claim and the
 //! commercial tier in `tier`; older/manual tokens may still use
 //! `license_id`. Both shapes are accepted.
@@ -153,6 +153,10 @@ fn verify_token(token: &str) -> Result<Claims, LicenseError> {
 fn edition_from_license_id(id: &str) -> &'static str {
     if id.starts_with("OS-NP-") {
         "Nonprofit / Education Edition"
+    } else if id.starts_with("OS-TM-") {
+        "Team Edition"
+    } else if id.starts_with("OS-BZ-") {
+        "Business Edition"
     } else if id.starts_with("OS-SM-") {
         "Small Organization Edition"
     } else if id.starts_with("OS-MID-") {
@@ -173,6 +177,8 @@ fn edition_from_tier(tier: &str) -> Option<&'static str> {
         | "nonprofit_education"
         | "nonprofit-education"
         | "nonprofit/education" => Some("Nonprofit / Education Edition"),
+        "team" | "tm" => Some("Team Edition"),
+        "business" | "bz" => Some("Business Edition"),
         "small" | "sm" => Some("Small Organization Edition"),
         "mid" | "medium" | "midmarket" | "mid-market" | "mid_market" | "mid org"
         | "mid organization" => Some("Mid Organization Edition"),
@@ -342,6 +348,14 @@ mod tests {
             "Nonprofit / Education Edition"
         );
         assert_eq!(
+            edition_from_license_id("OS-TM-AAAA-BBBB-CCCC-DDDD"),
+            "Team Edition"
+        );
+        assert_eq!(
+            edition_from_license_id("OS-BZ-AAAA-BBBB-CCCC-DDDD"),
+            "Business Edition"
+        );
+        assert_eq!(
             edition_from_license_id("OS-SM-AAAA-BBBB-CCCC-DDDD"),
             "Small Organization Edition"
         );
@@ -400,6 +414,8 @@ mod tests {
     fn tier_claim_maps_all_paddle_editions() {
         let cases = [
             ("nonprofit", "Nonprofit / Education Edition"),
+            ("team", "Team Edition"),
+            ("business", "Business Edition"),
             ("small", "Small Organization Edition"),
             ("mid", "Mid Organization Edition"),
             ("large", "Large Organization Edition"),
