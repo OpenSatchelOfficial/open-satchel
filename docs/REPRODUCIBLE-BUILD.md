@@ -1,196 +1,177 @@
-# Reproducible Build Recipe
+# Build From Source and Check a Release
 
-**Goal:** any reviewer with the same git SHA + the same toolchain
-versions can rebuild the binary and get a byte-identical (or
-ABI-identical) artifact, then verify it matches what we shipped.
+How to build Open Satchel yourself from the exact source of a release,
+and what you can check against the files we publish.
 
-This is procurement-grade evidence that no supply-chain tampering
-happened between source commit and signed binary.
+Two builds of the same source do not come out byte for byte identical
+(see "App file" below), so a matching hash is not the test. What you can
+confirm is that the source, every npm package and every Rust crate are
+the same ones the release used.
+
+The commands are for a POSIX shell. On Windows, use Git Bash.
 
 ---
 
-## Toolchain pin
+## Tools
 
-| Tool | Pinned version | How to verify |
-|------|----------------|---------------|
-| Node | **18.x or 20.x LTS** | `node --version` |
+| Tool | Version | How to check |
+|------|---------|--------------|
+| Node | 20 | `node --version` |
 | npm | bundled with Node | `npm --version` |
-| Rust | **1.83.0 stable** (msrv) | `rustc --version` |
-| Cargo | bundled with Rust | `cargo --version` |
-| Tauri CLI | **2.x** | pulled by `npm ci` from package.json |
-| Platform | Win 11 / macOS 13+ / Ubuntu 22.04 | `uname -a` |
+| Rust | 1.88 or newer, stable | `rustc --version` |
+| Tauri CLI | 2.x | installed by `npm ci` |
+| System | Windows 11, macOS 13 or newer, or Ubuntu 22.04 | |
 
-For exact lockfile-resolved versions of every transitive dep, see
-[`docs/SBOM.md`](SBOM.md). A CycloneDX BOM is attached to GitHub
-Releases starting with v0.5.3.
+You also need the system packages Tauri lists for your platform:
+<https://tauri.app/start/prerequisites/>. The exact `apt-get` line for
+Ubuntu 22.04 is in `.github/workflows/release.yml`.
 
-If you use [rustup](https://rustup.rs):
-
-```sh
-rustup toolchain install 1.83.0
-rustup default 1.83.0
-```
+The release workflow uses Node 20 and whatever stable Rust is current that
+day. v0.5.3 was built with Node 20.20.2 and Rust 1.100.1.
 
 ---
 
-## Build recipe
-
-Three steps. **Do not** add `--legacy-peer-deps` or `--force` to npm —
-those are the slot where tampering hides.
+## Build
 
 ```sh
-# 1. Check out the exact commit you want to verify.
+# 1. Get the source of the release.
 git clone https://github.com/OpenSatchelOfficial/open-satchel.git
-cd Open-Satchel
-git checkout <SHA>
+cd open-satchel
+git checkout v0.5.3
+git status                     # should say "nothing to commit"
 
-# 2. Verify lockfile integrity is intact.
-git status                                    # must be clean
-git log -1 --format=%H                        # confirm SHA matches
-sha256sum package-lock.json src-tauri/Cargo.lock
+# 2. Install the npm packages exactly as locked.
+npm ci                         # not "npm install"
 
-# 3a. Install dependencies — STRICT lockfile mode.
-npm ci                                        # NOT npm install
-node scripts/install-pdfium.mjs               # native binding
-node scripts/install-form-font.mjs            # Source Sans 3 OTF
-
-# 3b. Build.
-npm run build                                 # Vite (TypeScript) bundle
-cd src-tauri && cargo build --release         # Rust binary
-cd ..
-npx tauri build                               # full installer / .app / .deb
+# 3. Build the app.
+npm run tauri:build -- --no-bundle
 ```
 
-`npm ci` is the critical step: it refuses to proceed unless the
-lockfile is in sync with `package.json` and every package's integrity
-hash matches `package-lock.json`. This is the equivalent of `cargo`'s
-default behavior with `Cargo.lock` (which is already strict).
+The app is `target/release/open-satchel` (`open-satchel.exe` on Windows).
+
+- `npm ci` stops if `package-lock.json` and `package.json` disagree, or if
+  a package does not match its hash in the lockfile. Do not add
+  `--legacy-peer-deps` or `--force`.
+- `npm ci` also runs `scripts/install-pdfium.mjs`, which downloads the
+  newest PDFium build. PDFium is not pinned, so a build made later can get
+  a newer one than the release has.
+- Use the Tauri command for the last step. A plain `cargo build` leaves
+  out the app's own pages and looks for a development server instead.
+
+To make the installers too, turn off the signed update files. They need a
+private key that only the project has:
+
+```sh
+npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
+
+They land in `target/release/bundle/`.
 
 ---
 
-## Verification
+## Check
 
-### 1. Lockfile hashes
+### Source and dependencies
 
-```sh
-sha256sum package-lock.json src-tauri/Cargo.lock
-```
-
-Compare against the values published in the GitHub release notes for
-the corresponding tag. A mismatch means either:
-
-- You're not on the tagged SHA (`git log -1 --format=%H`).
-- Someone modified the lockfile between the tag and your checkout —
-  contact the release engineer immediately.
-
-### 2. SBOM check
-
-The `sbom.cyclonedx.json` attached to the release names the commit it
-was made from, under `open-satchel:commit`:
+Download `sbom.cyclonedx.json` from the release (v0.5.3 and later). It
+names the commit the release was built from, under `open-satchel:commit`:
 
 ```sh
-jq -r '.metadata.properties[].value' sbom.cyclonedx.json
+grep -A1 'open-satchel:commit' sbom.cyclonedx.json
+git log -1 --format=%H         # in your checkout: the same commit
 ```
 
-It should match `git log -1 --format=%H` in your checkout. Each npm
-package and crate in the file also carries the hash from
-`package-lock.json` or `Cargo.lock`, so you can compare any entry with
-your own copy of the lockfile.
-
-### 3. Binary hash (best-effort)
+It also lists every npm package and crate with the hash from the lockfile.
+To compare the whole list, make your own and diff the two:
 
 ```sh
-sha256sum src-tauri/target/release/open-satchel       # or .exe / .app
+npm run sbom
+diff sbom/sbom.cyclonedx.json /path/to/release/sbom.cyclonedx.json
 ```
 
-**Caveat:** byte-identical reproducibility for native binaries
-requires:
+Only the serial number, the timestamp and the PDFium entry should differ.
+v0.5.3 came out before this script was added, so for that release run it
+from a checkout of `main` instead:
 
-- Same compiler version (Rust 1.83.0).
-- Same linker version (varies by OS/distro).
-- `SOURCE_DATE_EPOCH` set to commit timestamp (eliminates embedded
-  build timestamps).
-- No timestamp / build-host strings injected (`--remap-path-prefix`
-  to scrub local paths).
-
-We don't currently produce 100% byte-identical binaries across hosts —
-the linker + build host inject strings. Component-level
-reproducibility (lockfile-pinned versions + integrity hashes) IS
-guaranteed.
-
-### 4. Static gates
-
-`npm run verify` runs four reproducibility-critical gates locally:
-
-```
-✓ TypeScript type-check
-✓ Vite production build
-✓ Cargo lib tests (43 tests)
-✓ SBOM generation
+```sh
+node scripts/generate-sbom.mjs --root /path/to/v0.5.3-checkout --out my-sbom.json
 ```
 
-All four pass on a clean checkout = environment is set up correctly.
-A pure-source change (no toolchain version drift) should never break
-these.
+### Installers
+
+`SHA256SUMS.txt` on the release (v0.5.3 and later) has the SHA-256 of
+every other file in it. Put it next to your download and run:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+### App file
+
+Do not expect the hash of your own `target/release/open-satchel` to match
+the one in our installer. Compiler and linker versions, folder paths and
+build times can all end up in the file, and we do not control for them yet.
+
+### Tests
+
+The same checks GitHub runs on every push to `main`:
+
+```sh
+npx tsc --noEmit
+npx vite build
+cd src-tauri
+cargo check --no-default-features
+cargo test --lib --no-default-features
+```
 
 ---
 
-## Air-gap verification
+## Build without a network
 
-The build process can run fully offline once dependencies are fetched.
-After the initial `npm ci` and `cargo fetch`, no network access is
-required:
+Once everything is downloaded, the build needs no connection:
 
 ```sh
-# Pre-fetch everything (online).
+# Online
 npm ci
-cargo fetch --manifest-path src-tauri/Cargo.toml
-node scripts/install-pdfium.mjs
-node scripts/install-form-font.mjs
+cargo fetch --locked
 
-# Disconnect the network.
-# Build offline.
-npm run build
-cd src-tauri && cargo build --release --offline
+# Offline
+export CARGO_NET_OFFLINE=true
+npm run tauri:build -- --no-bundle
 ```
 
-The `--offline` flag tells cargo to refuse any network operation —
-useful for verifying the lockfile-resolved deps fully cover the build.
+`CARGO_NET_OFFLINE` makes cargo refuse to go online, so the build fails if
+it needs a crate that was not downloaded.
 
 ---
 
 ## Troubleshooting
 
-**`npm ci` errors with "lockfile out of sync":**
-Lockfile was edited or `package.json` was edited without running
-`npm install`. Don't `npm install` to fix it — that defeats the
-audit. Instead, regenerate the lockfile from a clean SHA:
+**`npm ci` says the lockfile is out of sync.** One of the two files was
+edited. Put both back instead of running `npm install`, which would
+rewrite the lockfile:
 
 ```sh
-git checkout package-lock.json
+git checkout package.json package-lock.json
 npm ci
 ```
 
-**`cargo build` fetches a new dep version:**
-Shouldn't happen — `Cargo.lock` is committed. If it does, somebody
-updated `Cargo.toml` without running `cargo update`. Same fix as
-above:
+**`git status` shows `src-tauri/Cargo.toml` changed after a build.** The
+Tauri CLI rewrites that file, and on Windows the line endings can change.
+If `git diff` shows nothing, nothing else did.
+
+**Cargo wants to change `Cargo.lock`.** A `Cargo.toml` was edited. Put the
+files back:
 
 ```sh
-git checkout src-tauri/Cargo.lock
-cargo build --offline
+git checkout Cargo.lock Cargo.toml src-tauri/Cargo.toml crates
 ```
-
-**Build succeeds but binary hash differs from release:**
-Expected unless you control linker version + SOURCE_DATE_EPOCH +
-build-host paths. The lockfile + SBOM diff is the authoritative
-"same source" signal.
 
 ---
 
 ## Related
 
-- [`docs/SBOM.md`](SBOM.md) — component-level inventory format.
-- [`docs/AIRGAP-AUDIT.md`](AIRGAP-AUDIT.md) — runtime air-gap evidence.
-- [`docs/COMPLIANCE-CHECKLIST.md`](COMPLIANCE-CHECKLIST.md) — broader
-  procurement posture.
+- [`docs/SBOM.md`](SBOM.md): what is in the SBOM file.
+- [`docs/AIRGAP-AUDIT.md`](AIRGAP-AUDIT.md): which network calls the app makes.
+- [`docs/COMPLIANCE-CHECKLIST.md`](COMPLIANCE-CHECKLIST.md): what we do and
+  do not claim.

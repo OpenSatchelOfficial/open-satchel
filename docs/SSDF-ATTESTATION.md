@@ -19,7 +19,7 @@
 |----------|----|--------|----------|
 | Define security requirements | PO.1 | Met | Local-first architecture eliminates most network-facing attack surface. Security requirements documented in [SECURITY.md](../SECURITY.md) and [PRIVACY.md](../PRIVACY.md). |
 | Maintain secure environments | PO.3 | Met | Development uses pinned dependency versions (`package-lock.json`, `Cargo.lock`). CI builds from locked dependencies only. |
-| Define criteria for checks | PO.4 | Met | Four static verification gates (`npm run verify`): TypeScript strict-mode, Vite production build, Cargo library build, SBOM generation. All must pass before merge. |
+| Define criteria for checks | PO.4 | Met | Four checks run on Windows, Linux and both kinds of Mac for every push to `main` and for pull requests that change the code: TypeScript strict mode, Vite production build, `cargo check` and the Rust library tests (`.github/workflows/build-multiplatform.yml`). |
 
 ---
 

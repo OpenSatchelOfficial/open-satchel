@@ -22,8 +22,14 @@ tag. Crate licenses come from each crate's own manifest. PDFium, the
 vendored zgapdfsigner and the bundled fonts are listed as well, because
 they ship with the app but are in neither lockfile.
 
-The script that makes it is not in this repository yet, so use the file
-attached to the release.
+The release workflow makes it with
+[`scripts/generate-sbom.mjs`](../scripts/generate-sbom.mjs). To make one for
+your own checkout (it needs Node and Rust, and writes
+`sbom/sbom.cyclonedx.json`):
+
+```sh
+npm run sbom
+```
 
 v0.5.3 lists 974 components:
 
@@ -135,8 +141,10 @@ is in place.
 - **Lockfiles list more than one installer contains.** They include
   packages used only to build the app and crates used only on another
   operating system.
-- **PDFium is not pinned.** The build fetches the current PDFium build,
-  so its version is the one that was current when the release was made.
+- **PDFium is not pinned.** The build fetches the newest PDFium build, so
+  the version listed is the newest one from before the first file of the
+  release was uploaded. A file you make yourself lists PDFium without a
+  version.
 
 ## Related
 

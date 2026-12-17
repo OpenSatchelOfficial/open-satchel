@@ -1,0 +1,101 @@
+name: Release checksums and SBOM
+
+# Makes sbom.cyclonedx.json and SHA256SUMS.txt for a release and attaches
+# them. release.yml calls this once every installer is up.
+#
+# Started by hand it is a trial run: the files are kept on the run and the
+# release is left alone, unless "upload" is ticked.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      upload:
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, for example v0.5.3'
+        required: true
+        type: string
+      upload:
+        description: 'Attach the files to the release (replaces older ones)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  files:
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+
+    steps:
+      # The generator, from the branch or tag this workflow runs on.
+      - uses: actions/checkout@v4
+
+      # The source the release was built from.
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          path: release-source
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # scripts/install-pdfium.mjs takes the newest PDFium build, so the one in
+      # the installers is the newest from before the first installer was up.
+      - name: Find the PDFium version
+        run: |
+          FIRST=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '[.assets[].created_at] | min')
+          export FIRST
+          PDFIUM=$(gh api 'repos/bblanchon/pdfium-binaries/releases?per_page=50' --jq '
+            [.[] | select((.prerelease or .draft) | not) | select(.published_at < env.FIRST)]
+            | max_by(.published_at) | (.name | ltrimstr("PDFium ")) + "@" + .tag_name')
+          echo "first file: $FIRST, PDFium: $PDFIUM"
+          echo "PDFIUM=$PDFIUM" >> "$GITHUB_ENV"
+
+      - name: Make the SBOM
+        run: node scripts/generate-sbom.mjs --root release-source --out files/sbom.cyclonedx.json --pdfium "$PDFIUM"
+
+      # GitHub works out a SHA-256 for every file it receives. Use those for the
+      # installers, and add the SBOM made above.
+      - name: Make the checksum file
+        working-directory: files
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '
+            .assets[] | select(.name != "SHA256SUMS.txt" and .name != "sbom.cyclonedx.json")
+            | (.digest // "missing" | ltrimstr("sha256:")) + "  " + .name' > installers.txt
+          { cat installers.txt; sha256sum sbom.cyclonedx.json; } | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          rm installers.txt
+          cat SHA256SUMS.txt
+          if grep -qvE '^[0-9a-f]{64}  [^ ]+$' SHA256SUMS.txt; then
+            echo "::error::A line in SHA256SUMS.txt has no SHA-256"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: files/
+
+      - name: Attach both files to the release
+        if: inputs.upload
+        run: gh release upload "$TAG" files/SHA256SUMS.txt files/sbom.cyclonedx.json --clobber
+
+      - name: Check what the release now serves
+        if: inputs.upload
+        run: |
+          mkdir served
+          gh release download "$TAG" --dir served --pattern SHA256SUMS.txt --pattern sbom.cyclonedx.json --pattern '*.sig'
+          cd served
+          sha256sum -c --ignore-missing SHA256SUMS.txt

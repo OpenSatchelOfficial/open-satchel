@@ -40,6 +40,9 @@ src-tauri/resources/pdfium/pdfium.dll
 src-tauri/resources/pdfium/libpdfium.so
 src-tauri/resources/pdfium/libpdfium.dylib
 
+# Made by `npm run sbom`; the file for a release is attached to it
+/sbom
+
 # OS
 .DS_Store
 Thumbs.db

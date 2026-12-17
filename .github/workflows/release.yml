@@ -88,3 +88,10 @@ jobs:
           args: ${{ matrix.args }}
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
+
+  # Only runs when all four builds above have finished and uploaded.
+  release-files:
+    needs: publish-tauri
+    uses: ./.github/workflows/release-files.yml
+    with:
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}

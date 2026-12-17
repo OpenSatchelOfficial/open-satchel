@@ -61,9 +61,10 @@ npm run tauri:build
 4. Let `.github/workflows/release.yml` build the signed artifacts.
 5. Confirm the GitHub release contains `latest.json`, installers, and
    matching `.sig` files.
-6. Attach `sbom.cyclonedx.json` (see [SBOM.md](SBOM.md)) and a
-   `SHA256SUMS.txt` that covers every other file in the release. The
-   workflow does not make these two yet.
+   Once all four builds are up, the workflow adds `sbom.cyclonedx.json`
+   (see [SBOM.md](SBOM.md)) and `SHA256SUMS.txt`. If a build failed, re-run
+   the failed jobs and the two files follow. To make them on their own, run
+   `.github/workflows/release-files.yml` by hand with the tag.
 
 The installed app checks for updates on startup and exposes a manual
 check in About -> Updates.
