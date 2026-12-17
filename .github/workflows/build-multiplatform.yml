@@ -28,7 +28,7 @@ jobs:
         include:
           - os: windows-latest
             label: 'win-x64'
-          - os: macos-latest        # Apple Silicon (arm64)
+          - os: macos-15            # Apple Silicon (arm64)
             label: 'mac-arm64'
           - os: macos-15-intel      # Intel (x86_64)
             label: 'mac-x64'
