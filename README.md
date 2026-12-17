@@ -115,6 +115,6 @@ Also building on: [pdf-lib](https://pdf-lib.js.org/), [pdf.js](https://mozilla.g
 
 No email gate. No cloud sync. No telemetry. No AI API dependencies. All
 document processing is local. Network activity is limited to signed
-update checks, opt-in timestamp/OCSP calls during signing, and one-time
-OCR language model downloads. See [PRIVACY.md](PRIVACY.md) for the
-complete network inventory.
+update checks and opt-in timestamp/OCSP calls during signing. OCR works
+offline: the English language data ships with the app. See
+[PRIVACY.md](PRIVACY.md) for the complete network inventory.

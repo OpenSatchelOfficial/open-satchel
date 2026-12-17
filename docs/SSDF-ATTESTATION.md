@@ -28,7 +28,7 @@
 | Practice | ID | Status | Evidence |
 |----------|----|--------|----------|
 | Protect code from unauthorized access | PS.1 | Met | Source hosted on GitHub with branch protection on `main`. Commits are attributed to verified accounts. |
-| Provide SBOM | PS.4 | Met | CycloneDX 1.5 SBOM generated via `npm run sbom`. Covers ~507 npm + ~598 Cargo components with PURL identifiers and integrity hashes. See [docs/SBOM.md](SBOM.md). |
+| Provide SBOM | PS.4 | Met | CycloneDX 1.5 SBOM attached to GitHub Releases starting with v0.5.3, where it lists 974 components with their licenses, plus the versions and hashes from the lockfiles. See [docs/SBOM.md](SBOM.md). |
 | Archive and protect releases | PS.5 | Partial | Release binaries are published as GitHub Releases with signed Tauri updater artifacts and checksums. OS-level code signing is planned but not yet in place. |
 | Secure the build | PS.6 | Met | Reproducible build from tagged source. Build commands documented in README.md. Vendored dependencies in `/vendor/` with upstream hash verification. |
 
@@ -38,7 +38,7 @@
 
 | Practice | ID | Status | Evidence |
 |----------|----|--------|----------|
-| Design to meet security requirements | PW.1 | Met | Local-first architecture: no telemetry, no accounts, no cloud sync. Network calls limited to signed update checks, OCR model downloads, and opt-in TSA/OCSP with allow-listed endpoints. |
+| Design to meet security requirements | PW.1 | Met | Local-first architecture: no telemetry, no accounts, no cloud sync. Network calls limited to signed update checks and opt-in TSA/OCSP with allow-listed endpoints. |
 | Review designs for compliance | PW.2 | Met | Compliance posture documented in [COMPLIANCE-CHECKLIST.md](COMPLIANCE-CHECKLIST.md) covering HIPAA, FedRAMP controls, SOC 2, GDPR, and US state privacy laws. |
 | Reuse secure components | PW.4 | Met | Cryptographic operations use vetted libraries: `node-forge` (BSD-3), `cryptoki` (Apache-2.0), AES-256 via `aes` crate. No hand-rolled crypto primitives. |
 | Configure defaults securely | PW.9 | Met | The updater accepts only signed artifacts matching the embedded public key. TSA timestamping and OCSP are opt-in per signing operation. CSP headers restrict WebView capabilities. |
@@ -63,10 +63,10 @@
 |------|---------------|
 | **Lockfiles** | `package-lock.json` and `Cargo.lock` are committed and enforced (`npm ci` for installs). |
 | **Integrity verification** | npm lockfile carries SHA-512 hashes per package. Cargo lockfile carries checksums. |
-| **SBOM** | CycloneDX 1.5, attached to releases. See [SBOM.md](SBOM.md). |
+| **SBOM** | CycloneDX 1.5, attached to releases starting with v0.5.3. See [SBOM.md](SBOM.md). |
 | **Vulnerability scanning** | SBOM is consumable by Dependency-Track, Snyk, FOSSA for CVE matching. `cargo audit` and `npm audit` are available for manual runs; CI automation of these checks is planned. |
 | **Vendored code** | `vendor/zgapdfsigner/` — upstream hash verified, attribution in `ATTRIBUTION.md`. |
-| **License compliance** | All runtime deps are permissive (MIT, Apache-2.0, BSD-3). No copyleft in the shipped binary. veraPDF (GPL-3.0) is dev-time only. |
+| **License compliance** | Third-party dependencies are under permissive licenses (MIT, Apache-2.0, BSD and similar), except five Rust crates under MPL-2.0, used unmodified. See [SBOM.md](SBOM.md). veraPDF (GPL-3.0) is dev-time only. |
 
 ---
 
@@ -91,7 +91,6 @@
 |-----|------|
 | Code signing not yet in place | Planned pre-v1.0. Will use a code-signing certificate for Windows (Authenticode) and macOS (Developer ID). |
 | No formal CVE assignment process | Will adopt for v1.0 stable, with a CNA or via MITRE's CVE request form. |
-| Cargo license data not in SBOM | SBOM generator does not yet populate license fields for Cargo dependencies. Planned: bundle a license-cache regenerated quarterly. |
 | No automated vulnerability scan in CI | Planned: `cargo audit` + `npm audit` as CI gates. |
 
 ---

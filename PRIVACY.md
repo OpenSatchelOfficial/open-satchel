@@ -1,6 +1,6 @@
 # Open Satchel — Privacy & Security Statement
 
-Last updated: 2026-05-24
+Last updated: 2026-12-17
 
 Open Satchel is designed for privacy-conscious users and regulated
 industries that cannot rely on cloud-based document editors. This
@@ -36,38 +36,30 @@ sent by these calls.
 |---|---|---|---|---|---|
 | 1 | RFC 3161 time-stamp during PDF signing | User-selected TSA URL (FreeTSA, DigiCert, Sectigo, Entrust, etc). | Embeds a trusted timestamp in a signature. | The TimeStampReq — a ~200-byte hash of the signature. No document content, no metadata. | Yes — uncheck "Add timestamp" in the Sign dialog. |
 | 2 | OCSP / CRL lookup during LTV-enabled PDF signing | The OCSP responder named in the signing cert. | Long-Term Validation embeds cert revocation proof. | The cert serial number. No document content. | Yes — uncheck "Embed LTV data" in the Sign dialog. |
-| 3 | Tesseract OCR trained-data download | `cdn.jsdelivr.net` | Downloads language model files (`eng.traineddata`, etc) on first OCR run per language. ~2-10 MB per language. Cached locally after the first download — never fetched again for that language. | An HTTP GET for the model file. No document content, no user data. | Yes — pre-place `.traineddata` files in the app data directory for air-gapped operation (see below). |
-| 4 | Signed update check | `github.com` / `objects.githubusercontent.com` through the Open Satchel GitHub Releases feed | Checks whether a newer signed installer is available and downloads it only after the user chooses to install. | HTTPS GET metadata such as current app version, OS target, and CPU architecture. No document content, filenames, license data, or user settings. | Block GitHub Releases at the network layer, or build from source with the updater plugin/config removed. |
+| 3 | Signed update check, shortly after the app starts | `github.com` / `objects.githubusercontent.com` through the Open Satchel GitHub Releases feed | Checks whether a newer signed installer is available and downloads it only after the user chooses to install. | HTTPS GET metadata such as current app version, OS target, and CPU architecture. No document content, filenames, license data, or user settings. | Block GitHub Releases at the network layer, or build from source with the updater plugin/config removed. |
 
 **Calls 1-2** (TSA and OCSP) are routed through the Tauri-native Rust
 HTTP client (not the WebView's JS `fetch`) to a strict host allow-
 list maintained in `src-tauri/src/commands/tsa.rs`. Any URL not on
 the allow-list is rejected.
 
-**Call 3** (Tesseract) is made by the `tesseract.js` library inside
-the WebView. It only fires the first time you run OCR in a given
-language and does not send any document content.
-
-**Call 4** (updates) is handled by Tauri's updater plugin. Update
+**Call 3** (updates) is handled by Tauri's updater plugin. Update
 artifacts must verify against the public key embedded in
 `src-tauri/tauri.conf.json`; a bad signature is rejected before install.
 
 **No other code in the app makes network calls.** Any network
 activity beyond the cases above is a bug — report it.
 
-### Air-gapped OCR
+### OCR works offline
 
-For environments that cannot permit any outbound connection, place the
-needed `.traineddata` files (available from the
-[tessdata](https://github.com/tesseract-ocr/tessdata) repository) in
-the app's data directory before first OCR use:
+OCR runs on your computer with Tesseract.js. The English language data
+ships inside the app, so nothing is downloaded, including the first time
+you use it. English is the only OCR language in the current beta.
 
-- **Windows:** `%APPDATA%\dev.opensatchel.desktop\tessdata\`
-- **macOS:** `~/Library/Application Support/dev.opensatchel.desktop/tessdata/`
-- **Linux:** `~/.config/dev.opensatchel.desktop/tessdata/`
-
-When the files are already present, Tesseract.js skips the download
-entirely.
+Until 2026-12-17 this page said the app downloads OCR language files
+from `cdn.jsdelivr.net` on first use. That stopped being true in v0.5.0,
+which put the data inside the app. The app's Content Security Policy
+(Section 8) also blocks that kind of request.
 
 ---
 
@@ -118,7 +110,7 @@ below lists the full picture as of 2026-05-24.
 | pdf-lib | PDF read/write | No | MIT |
 | pdfjs-dist | PDF rendering + text extraction | No | Apache-2.0 |
 | Fabric.js | Canvas annotation overlay | No | MIT |
-| Tesseract.js | OCR | Downloads trained-data `.traineddata` files from cdn.jsdelivr.net on first OCR run only. Cached locally after. | Apache-2.0 |
+| Tesseract.js | OCR | No. The English language data ships with the app. | Apache-2.0 |
 | zgapdfsigner (vendored) | PDF digital signing | Calls user-selected TSA / OCSP URLs (see Section 2) | MIT |
 | node-forge | PKI, certs, PKCS#7 | No | BSD-3-Clause |
 | docx | PDF → Word writer | No | MIT |
@@ -134,13 +126,10 @@ Apache-2.0, BSD, or OFL, and a few are dual-licensed packages where Open
 Satchel relies on the permissive option. See `CREDITS.md`, the generated SBOM,
 and the package/crate license files for the canonical notices.
 
-**The routine off-device calls users should know about:** the updater
-checks GitHub Releases for signed builds, and Tesseract.js pulls
-language trained-data (`eng.traineddata`, etc) from `cdn.jsdelivr.net`
-the first time you run OCR in a given language. OCR data is cached
-afterwards. For fully air-gapped operation, pre-place the `.traineddata`
-files in the app data directory and block GitHub Releases or build
-without the updater.
+**The one routine off-device call to know about:** the updater checks
+GitHub Releases for signed builds shortly after the app starts. For
+fully air-gapped operation, block GitHub Releases or build without the
+updater, and leave timestamps and LTV off when signing.
 
 ---
 
@@ -175,11 +164,14 @@ Size) to confirm redacted content streams are actually smaller.
   Authenticode + macOS Developer ID). Until then, binaries are
   unsigned — buyers should compile from source or verify the
   published SHA-256 checksum against their own build.
-- **Release checksums.** Each GitHub Release will include a
-  `SHA256SUMS.txt` file listing the SHA-256 hash of every published
-  artifact. Verify with `sha256sum -c SHA256SUMS.txt`.
-- **SBOM per release.** A CycloneDX 1.5 SBOM (`sbom.cyclonedx.json`)
-  is attached to each release for supply-chain auditing. See
+- **Release checksums.** Starting with v0.5.3, GitHub Releases include a
+  `SHA256SUMS.txt` file with the SHA-256 hash of every other file in the
+  release. Put it next to the installer you downloaded and run
+  `sha256sum -c --ignore-missing SHA256SUMS.txt`. On Windows, run
+  `Get-FileHash` on the installer in PowerShell and compare the result
+  with the line in the file.
+- **SBOM.** Starting with v0.5.3, GitHub Releases include a CycloneDX 1.5
+  SBOM (`sbom.cyclonedx.json`) for supply-chain auditing. See
   [docs/SBOM.md](docs/SBOM.md).
 - Source is buildable from the tagged commit with the commands in
   `README.md`. Byte-for-byte reproducibility is not guaranteed across

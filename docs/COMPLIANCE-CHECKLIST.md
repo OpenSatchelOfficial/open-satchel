@@ -25,10 +25,9 @@ These are the shape facts that make most compliance work tractable:
    operates in a tenant-of-one — their own machine.
 2. **No document data leaves the device** during normal operation. See
    [AIRGAP-AUDIT.md](AIRGAP-AUDIT.md) for the static-analysis
-   evidence. Network exceptions are signed update checks, opt-in RFC
-   3161 TSA timestamping, OCSP/CRL revocation checks (allow-listed in
-   source) when the user signs a document, and first-run OCR model
-   downloads when a language model is not already local.
+   evidence. Network exceptions are signed update checks, and opt-in RFC
+   3161 TSA timestamping and OCSP/CRL revocation checks (allow-listed in
+   source) when the user signs a document.
 3. **No telemetry, no analytics, no license-check server.** The
    updater checks GitHub Releases for signed artifacts; it does not send
    documents, filenames, license keys, user settings, or analytics.
@@ -79,14 +78,14 @@ Mapping the most-cited:
 | AC-3 Access Enforcement | Inherits OS | App relies on OS ACLs; no app-level access matrix to misconfigure. |
 | AU-2 Audit Events | Partial | OS-level filesystem audit covers reads/writes. App-level audit is out of scope. |
 | CM-2 Baseline Configuration | Met | Single binary, no runtime configuration server. The shipping bundle = the baseline. |
-| CM-7 Least Functionality | Met | Network-capable paths are limited to signed updates, OCR model downloads, and signing validation/timestamp flows documented in PRIVACY.md. |
+| CM-7 Least Functionality | Met | Network-capable paths are limited to signed updates and signing validation/timestamp flows documented in PRIVACY.md. |
 | CP-9 System Backup | Customer | Buyer's backup policy applies to user files. App is stateless across runs except for `recents` list. |
 | IA-2 Identification & Authentication | Inherits OS | OS user identity is the app's identity. |
 | RA-5 Vulnerability Scanning | Met | Source is public; CVE scans are reproducible by buyer. |
 | SC-7 Boundary Protection | **Met by design** | App makes no document-bearing network calls. Update checks go to GitHub Releases; TSA/OCSP calls are opt-in and allow-listed. The app's network boundary is "the OS process." |
 | SC-13 Cryptographic Protection | Met | AES-256 (R=6, PDF 2.0) for password encryption; RSA-2048 / RSA-3072 / RSA-4096 / EC-P256 / EC-P384 for signatures via PKCS#11. NIST-approved algorithms throughout. |
 | SC-28 Protection of Information at Rest | Customer-configurable | App supports password-encrypting any saved PDF; the cipher is AES-256. Whether to enforce is a customer policy. |
-| SI-7 Software, Firmware, & Information Integrity | Partial | Source is version-controlled with attributed commits; binary build is reproducible from source with SHA-256 checksums published per release. Code signing (Authenticode / Developer ID) is planned pre-v1.0. |
+| SI-7 Software, Firmware, & Information Integrity | Partial | Source is version-controlled with attributed commits; binary build is reproducible from source with SHA-256 checksums published per release starting with v0.5.3. Code signing (Authenticode / Developer ID) is planned pre-v1.0. |
 
 **Air-Gap deployments.** Open Satchel can be used in FedRAMP-style
 air-gapped environments if outbound GitHub Releases access is blocked
@@ -223,8 +222,8 @@ In the interest of procurement honesty, we DON'T claim:
   Group Policy at the OS layer to deploy a config file.
 - **Tamper-evident binary signing distributed by us.** Code signing
   (Windows Authenticode + macOS Developer ID) is planned for pre-v1.0.
-  Until then, each GitHub Release includes a `SHA256SUMS.txt` for
-  hash verification. Buyers can also compile from source and sign
+  Until then, GitHub Releases include a `SHA256SUMS.txt` for hash
+  verification, starting with v0.5.3. Buyers can also compile from source and sign
   with their own internal CA for distribution.
 - **"Compliant with" any specific standard certification.**
   Compliance is the buyer's deployment-specific assertion, not a

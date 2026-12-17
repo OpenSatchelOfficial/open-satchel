@@ -1,6 +1,6 @@
 # Air-Gap Audit — Open Satchel v0.1.0
 
-**Date:** 2026-05-24
+**Date:** 2026-05-24. OCR entries corrected 2026-12-17 against v0.5.3.
 **Scope:** Static-analysis sweep of the entire shipped binary's network
 posture. Sales artifact for gov / hospital / regulated-industry
 procurement teams whose checklist asks "what does this app phone home?"
@@ -14,7 +14,7 @@ procurement teams whose checklist asks "what does this app phone home?"
   edit / fill / sign-with-self-cert / save / print / redact / convert
   — none of those operations send document bytes. Every document byte
   stays on the user's disk.
-- **Four narrow exceptions, none of which transmit document content:**
+- **Three narrow exceptions, none of which transmit document content:**
   1. **Cryptographic timestamping (TSA / OCSP / CRL).** When a user
      elects to add an RFC 3161 timestamp to their signature, OR builds
      an LTV (long-term-validation) bundle for a signature, the Rust
@@ -25,32 +25,26 @@ procurement teams whose checklist asks "what does this app phone home?"
      rebuild + recompile. Hosts outside the list are rejected with
      `"host not in allow-list"`. **Disabled by:** unchecking "Add
      timestamp" / "Embed LTV data" in the Sign dialog.
-  2. **Tesseract OCR trained-data download.** On the first OCR run
-     for a given language, `tesseract.js` downloads the language model
-     file (`eng.traineddata`, etc., ~2-10 MB) from `cdn.jsdelivr.net`.
-     The file is cached locally after the first download and never
-     fetched again for that language. No document content or user data
-     is sent — only an HTTP GET for the model file. **Disabled by:**
-     pre-placing `.traineddata` files in the app data directory before
-     first use (see [PRIVACY.md](../PRIVACY.md) Section 2,
-     "Air-gapped OCR").
-  3. **Dev-mode font fetch (Vite-served, local).** When a form value
+  2. **Dev-mode font fetch (Vite-served, local).** When a form value
      contains non-WinAnsi codepoints, `editSerializer.ts` `fetch`-es
      `/fonts/SourceSans3-Regular.otf` from the Vite dev server (or
      from the bundled assets in production — same path, no network).
      The URL is relative; no external CDN. This is not a production
      network call.
-  4. **Signed update check.** On startup, Tauri's updater checks the
+  3. **Signed update check.** On startup, Tauri's updater checks the
      Open Satchel GitHub Releases feed for `latest.json`. The request
      can include current app version, target OS, and architecture. It
      sends no document content, filenames, license keys, user settings,
      or analytics. Installers are downloaded only when the user accepts
      an update, and signatures must match the public key embedded in
      `src-tauri/tauri.conf.json`.
+- **OCR is not an exception.** Tesseract.js runs locally and the English
+  language data has shipped inside the app since v0.5.0. Until 2026-12-17
+  this document still said it was downloaded from `cdn.jsdelivr.net`.
 
 For the strictest gov/hospital deployments: disable TSA in the Sign
-dialog, pre-place Tesseract trained-data files locally, and block the
-GitHub Releases updater feed or build without the updater plugin. With
+dialog, and block the GitHub Releases updater feed or build without the
+updater plugin. With
 those controls, document workflows make **zero** outbound connections.
 
 The rest of this doc is the receipts.
@@ -243,8 +237,8 @@ sign / OCR libraries plus React + Zustand + Tauri plugins. None of
 them call out to a SaaS endpoint:
 
 - `pdf-lib`, `pdfjs-dist`, `@pdf-lib/fontkit` — pure-JS PDF parsers
-- `tesseract.js` — runs WASM OCR locally; downloads trained-data from
-  `cdn.jsdelivr.net` on first use per language (see exception #2 above)
+- `tesseract.js`: runs WASM OCR locally, with the English language data
+  bundled in the app
 - `@tauri-apps/plugin-updater` — checks the GitHub Releases feed and
   installs only signed artifacts that match the embedded updater key
 - `node-forge` — pure-JS crypto
@@ -290,8 +284,7 @@ to `freetsa.org:443` ONLY — no other host.
 | Form fill (incl. Unicode) | NO | Source Sans 3 fetched from app bundle, not external. |
 | Save / Save-As / autosave | NO | Pure local file write. |
 | Print | NO | Goes to OS print spooler. |
-| OCR (after first-run setup) | NO | Tesseract.js runs locally (WASM). |
-| OCR (first run per language) | YES (one-time, disableable) | Downloads ~2-10 MB trained-data from `cdn.jsdelivr.net`. Pre-place files locally for air-gap. |
+| OCR | NO | Tesseract.js runs locally (WASM). English language data ships with the app. |
 | Convert to Word / Excel / PPT | NO | Pure-JS libraries. |
 | Compare / split / merge / redact | NO | Pure local. |
 | Sign with self-cert | NO | All crypto in-process. |
@@ -302,11 +295,10 @@ to `freetsa.org:443` ONLY — no other host.
 | Update check | YES | Startup check to GitHub Releases for signed updater metadata. No document content, filenames, license data, or analytics. |
 
 Open Satchel meets the "no data leaves the device" baseline that gov
-/ hospital / legal procurement requires, with four narrow exceptions
-(signed update checks, TSA timestamping, OCSP/CRL revocation checks,
-and Tesseract trained-data download). None transmit document content or
-user data; strict air-gap deployments can block GitHub Releases, disable
-TSA/LTV, and pre-place OCR data locally.
+/ hospital / legal procurement requires, with three narrow exceptions
+(signed update checks, TSA timestamping, and OCSP/CRL revocation
+checks). None transmit document content or user data; strict air-gap
+deployments can block GitHub Releases and disable TSA/LTV.
 
 The complete grep evidence + capability manifest + dependency list
 above is reproducible by anyone with `git clone` access — no privileged

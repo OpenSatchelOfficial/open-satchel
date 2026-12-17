@@ -157,10 +157,12 @@ Comprehensive reference — everything Open Satchel does today. See
 
 ## OCR
 
-- Tesseract.js engine, 14 built-in language packs
+- Tesseract.js engine, works offline. English is the only language in
+  the current beta
 - Auto-rotate via OSD (90/180/270° correction)
 - Deskew via projection-variance sweep (±5°)
-- Language auto-detect (OSD script → lang mapping)
+- Script detection (OSD). It can only switch to a language that ships
+  with the app, so for now that is English
 - Confidence-based **suspects review** — low-conf words with pixel
   crop + editable text
 - Output modes: clipboard / new tab / searchable PDF

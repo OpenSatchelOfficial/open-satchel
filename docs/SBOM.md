@@ -1,8 +1,7 @@
 # SBOM — Software Bill of Materials
 
 **Format:** CycloneDX 1.5 (OWASP-blessed; NIST SSDF compliant)
-**Output:** `sbom/sbom.cyclonedx.json`
-**Generation:** `npm run sbom`
+**File:** `sbom.cyclonedx.json`, attached to [GitHub Releases](https://github.com/OpenSatchelOfficial/open-satchel/releases) starting with v0.5.3
 
 ## Why
 
@@ -16,22 +15,21 @@ SBOM lets your security/compliance team:
 - **Track CVEs** — feed into Dependency-Track / Snyk / FOSSA
 - **Verify supply chain** — every dep has a PURL + integrity hash
 
-## Generating
+## Where it comes from
 
-```sh
-npm run sbom
-```
+The file is made from `package-lock.json` and `Cargo.lock` at the release
+tag. Crate licenses come from each crate's own manifest. PDFium, the
+vendored zgapdfsigner and the bundled fonts are listed as well, because
+they ship with the app but are in neither lockfile.
 
-This produces `sbom/sbom.cyclonedx.json`. The file is gitignored
-because the `serialNumber` (uuid) and `timestamp` change per run; you
-get reproducible component lists from the same lockfiles, so
-diff-stable component counts.
+The script that makes it is not in this repository yet, so use the file
+attached to the release.
 
-Latest run scope:
+v0.5.3 lists 974 components:
 
-- ~507 npm components (from `package-lock.json`)
-- ~598 cargo components (from `src-tauri/Cargo.lock`)
-- ~1105 total
+- 347 npm packages (from `package-lock.json`)
+- 621 Rust crates (from `Cargo.lock`)
+- PDFium, zgapdfsigner and four fonts
 
 ## What's in each component
 
@@ -41,27 +39,24 @@ Latest run scope:
   "bom-ref": "pkg:npm/react@18.3.1",
   "name": "react",
   "version": "18.3.1",
-  "purl": "pkg:npm/react@18.3.1",
-  "licenses": [{ "license": { "id": "MIT" } }],
   "scope": "required",
+  "hashes": [{ "alg": "SHA-512", "content": "..." }],
+  "licenses": [{ "license": { "id": "MIT" } }],
+  "purl": "pkg:npm/react@18.3.1",
   "properties": [
-    { "name": "open-satchel:source", "value": "package-lock.json" },
-    { "name": "open-satchel:resolved", "value": "https://registry.npmjs.org/..." },
-    { "name": "open-satchel:integrity", "value": "sha512-..." }
+    { "name": "open-satchel:source", "value": "package-lock.json" }
   ]
 }
 ```
 
-- **`bom-ref`** + **`purl`** are PackageURL strings (purl spec) — the
+- **`bom-ref`** + **`purl`** are PackageURL strings (purl spec), the
   industry-standard component identifier.
-- **`licenses`** uses SPDX license IDs from the package's manifest
-  (`license` field in `package.json` for npm; lookup against crates.io
-  for cargo, currently best-effort and may be empty).
-- **`scope`** distinguishes runtime (`required`) from dev-only
-  (`optional`).
-- **`integrity`** (npm only) carries the lockfile's SHA-512 hash —
-  matches `package-lock.json` `integrity` field. Tampered tarballs
-  fail this hash on `npm ci` install.
+- **`licenses`** uses the SPDX license from the package's own manifest.
+- **`scope`** (npm) separates runtime packages (`required`) from
+  development ones (`optional`).
+- **`hashes`** carries the SHA-512 hash from `package-lock.json` or the
+  SHA-256 hash from `Cargo.lock`. Tampered downloads fail these hashes
+  when the app is built.
 
 ## How procurement consumes it
 
@@ -79,49 +74,38 @@ Hand the BOM to your security team; the pitch is "every third-party
 component in this binary, machine-readable, version-pinned, with
 integrity hashes for supply-chain verification."
 
-## CI / per-release pinning
+## Per-release file
 
-The intent is to attach the SBOM to each GitHub release as a release
-artifact (alongside the signed binary). The `serialNumber` + timestamp
-provide per-release unique identity; the component list is
-deterministic from the lockfiles, so a build-from-source SBOM at the
-same git SHA produces the same component set (modulo serial/timestamp).
+Each file belongs to one release: it names the app version and the commit
+it was made from. The `serialNumber` and `timestamp` are unique to the
+file. The component list depends only on the source at that commit, apart
+from the PDFium version (see Limitations).
 
-Example release-artifact attachment:
+To get the v0.5.3 file:
 
 ```sh
-npm run sbom
-gh release upload v0.1.0 sbom/sbom.cyclonedx.json
+gh release download v0.5.3 -R OpenSatchelOfficial/open-satchel -p sbom.cyclonedx.json
 ```
 
 ## Spec compatibility
 
-The output file validates against:
-
-- CycloneDX 1.5 JSON schema
-- OWASP CycloneDX validator (online or `cyclonedx-cli validate`)
-- Dependency-Track default ingestion
-- Most SBOM tooling that accepts CycloneDX 1.4+
+The v0.5.3 file passes the CycloneDX 1.5 JSON schema. It has not been run
+through Dependency-Track, FOSSA or Snyk yet.
 
 If a buyer requires SPDX format instead, post-process with
 `cyclonedx-cli convert --output-format spdx`.
 
-## Cargo license coverage
+## Licenses
 
-The `Cargo.lock` file does not carry license metadata (unlike npm's
-`package.json`). To close this gap:
+Every component has a license filled in. Third-party components are under
+permissive licenses, or offer one as a choice, with five exceptions.
+These Rust crates are under MPL-2.0, which is a copyleft license that
+applies per file:
 
-- **`cargo-license`** (`cargo install cargo-license`) dumps the SPDX
-  license ID for every crate in the dependency tree. Run
-  `cargo license --json > cargo-licenses.json` to produce a
-  machine-readable snapshot.
-- The SBOM generator will be updated to merge `cargo-licenses.json`
-  into the CycloneDX output so that every Cargo component has a
-  populated `licenses` field.
-- Until that merge ships, buyers can run `cargo license` themselves
-  from the tagged source to confirm all Cargo dependencies are
-  permissively licensed. The current tree is MIT / Apache-2.0 /
-  BSD-2/3-Clause throughout — no copyleft in the shipped binary.
+- `cssparser`, `cssparser-macros`, `dtoa-short` and `selectors`
+- `option-ext`
+
+They are used unmodified from crates.io.
 
 ## Vulnerability scanning
 
@@ -148,9 +132,11 @@ is in place.
   what compiles into the binary. Runtime-injected deps (system
   libraries, OS-loaded fonts) are out of scope — those are the host's
   responsibility.
-- **Cargo license merge is pending.** License fields for Cargo
-  components in the CycloneDX output are currently empty. See "Cargo
-  license coverage" above for the interim workaround.
+- **Lockfiles list more than one installer contains.** They include
+  packages used only to build the app and crates used only on another
+  operating system.
+- **PDFium is not pinned.** The build fetches the current PDFium build,
+  so its version is the one that was current when the release was made.
 
 ## Related
 

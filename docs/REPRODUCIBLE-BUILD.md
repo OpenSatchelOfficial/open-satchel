@@ -21,8 +21,8 @@ happened between source commit and signed binary.
 | Platform | Win 11 / macOS 13+ / Ubuntu 22.04 | `uname -a` |
 
 For exact lockfile-resolved versions of every transitive dep, see
-[`docs/SBOM.md`](SBOM.md) — a CycloneDX BOM is generated per-release
-via `npm run sbom`.
+[`docs/SBOM.md`](SBOM.md). A CycloneDX BOM is attached to GitHub
+Releases starting with v0.5.3.
 
 If you use [rustup](https://rustup.rs):
 
@@ -83,17 +83,19 @@ the corresponding tag. A mismatch means either:
 - Someone modified the lockfile between the tag and your checkout —
   contact the release engineer immediately.
 
-### 2. SBOM diff
+### 2. SBOM check
+
+The `sbom.cyclonedx.json` attached to the release names the commit it
+was made from, under `open-satchel:commit`:
 
 ```sh
-npm run sbom
-diff <(jq -r '.components[] | "\(.purl)"' sbom/sbom.cyclonedx.json | sort) \
-     <(jq -r '.components[] | "\(.purl)"' /path/to/release/sbom.cyclonedx.json | sort)
+jq -r '.metadata.properties[].value' sbom.cyclonedx.json
 ```
 
-Empty diff = identical component list. The `serialNumber` and
-`timestamp` differ per run; everything else should match for the same
-git SHA.
+It should match `git log -1 --format=%H` in your checkout. Each npm
+package and crate in the file also carries the hash from
+`package-lock.json` or `Cargo.lock`, so you can compare any entry with
+your own copy of the lockfile.
 
 ### 3. Binary hash (best-effort)
 

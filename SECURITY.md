@@ -64,9 +64,9 @@ Open Satchel is a local-first desktop app. The primary security
 properties are:
 
 - **No document-bearing network egress.** Network-capable paths are
-  limited to signed update checks, first-run OCR model downloads, and
-  opt-in RFC 3161 TSA timestamping / OCSP/CRL lookups during PDF
-  signing. See [PRIVACY.md](PRIVACY.md) for the complete network table.
+  limited to signed update checks and opt-in RFC 3161 TSA timestamping /
+  OCSP/CRL lookups during PDF signing. OCR works offline. See
+  [PRIVACY.md](PRIVACY.md) for the complete network table.
 - **No telemetry or analytics.** The updater checks GitHub Releases for
   signed artifacts; it does not send documents, filenames, license
   data, user settings, or usage events.

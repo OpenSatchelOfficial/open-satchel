@@ -156,10 +156,9 @@ Review → OCR. Run on current page or all pages.
 Options:
 - Auto-rotate (OSD detection, corrects 90/180/270°)
 - Deskew (±5° projection-variance)
-- Auto-detect language (OSD script mapping)
-- 14 built-in languages (English, Chinese simpl/trad, Japanese,
-  Korean, French, German, Spanish, Italian, Portuguese, Dutch,
-  Polish, Russian, Arabic)
+- Auto-detect language (OSD script mapping). It can only switch to a
+  language that ships with the app
+- Language: English only in the current beta. It works offline
 - Suspect threshold — words below confidence N are flagged for
   review in a post-OCR dialog
 
