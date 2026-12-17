@@ -194,6 +194,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Undo only changes the tab you are looking at. In a box you type in, such as
   Find, Ctrl+Z undoes your typing there.
 - The cursor stays where it was after Ctrl+S.
+- **Intel Macs got the wrong page engine** - the Intel Mac download came with the
+  engine file for Apple chips, so the parts that need it could not use it. It
+  now comes with the right one.
 
 ### Changed
 
