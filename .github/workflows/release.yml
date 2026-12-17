@@ -22,7 +22,7 @@ jobs:
         include:
           - platform: windows-latest
             args: ''
-          - platform: macos-latest
+          - platform: macos-15
             args: '--target aarch64-apple-darwin'
           # Built on an Intel Mac: scripts/install-pdfium.mjs fetches the library
           # for the machine it runs on.
@@ -45,7 +45,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ startsWith(matrix.platform, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
         with:
