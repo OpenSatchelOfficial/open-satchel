@@ -19,6 +19,7 @@
 
 import * as pdfjsLib from 'pdfjs-dist'
 import { clusterParagraphs, type ParagraphBox } from './pdfParagraphs'
+import { boxToPdfRect, type PageView } from './pdfPageView'
 import { listEmbeddedImages, type EmbeddedImage } from './pdfImageOps'
 import { installStructTree, type StructElemSpec, type StructTreeSpec } from './pdfStructTree'
 
@@ -62,13 +63,13 @@ export async function autoTagDocument(
   // First pass: collect all paragraphs across all pages.
   // Track the body fontSize as the most-common (median) so headings
   // can be detected relative to body text.
-  type TaggedPara = ParagraphBox & { pageIndex: number; pageHeight: number; tag: string }
+  type TaggedPara = ParagraphBox & { pageIndex: number; view: PageView; tag: string }
   const allParas: TaggedPara[] = []
   for (let i = 0; i < pageCount; i++) {
     onProgress(0.05 + (i / pageCount) * 0.4, `Analyzing page ${i + 1}/${pageCount}…`)
-    const { paragraphs, pageHeight } = await clusterParagraphs(pdfjsDoc, i)
+    const { paragraphs, view } = await clusterParagraphs(pdfjsDoc, i)
     for (const p of paragraphs) {
-      allParas.push({ ...p, pageIndex: i, pageHeight, tag: 'P' })
+      allParas.push({ ...p, pageIndex: i, view, tag: 'P' })
     }
   }
 
@@ -93,8 +94,8 @@ export async function autoTagDocument(
     // Mark header/footer artifacts (top/bottom 8% of page).
     if (markArtifacts) {
       const yFromTop = p.bbox.y // y is from page top in pdfjs coords
-      const yFromBottom = p.pageHeight - (p.bbox.y + p.bbox.height)
-      const artifactZone = p.pageHeight * 0.08
+      const yFromBottom = p.view.height - (p.bbox.y + p.bbox.height)
+      const artifactZone = p.view.height * 0.08
       if (yFromTop < artifactZone || yFromBottom < artifactZone) {
         p.tag = 'Artifact'
       }
@@ -136,7 +137,7 @@ export async function autoTagDocument(
     const elem: StructElemSpec = {
       S: p.tag,
       pageIndex: p.pageIndex,
-      BBox: [p.bbox.x, p.bbox.y, p.bbox.x + p.bbox.width, p.bbox.y + p.bbox.height],
+      BBox: boxToPdfRect(p.bbox, p.view),
       // Truncate the title to keep the tree readable in editors;
       // the full text lives in the marked content (which we don't author yet).
       T: truncate(p.originalText, 60),

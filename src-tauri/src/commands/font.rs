@@ -34,6 +34,9 @@ pub struct FontInfo {
     pub file_name: String,
     pub path: String,
     pub source: String, // "system" | "imported"
+    /// The name a PDF uses for it: "SegoeUI-Bold". Empty when the file has none.
+    #[serde(default)]
+    pub ps_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,28 +85,29 @@ fn system_font_dirs() -> Vec<PathBuf> {
     out
 }
 
-fn parse_font_names(bytes: &[u8]) -> Option<(String, String, String)> {
+fn parse_font_names(bytes: &[u8]) -> Option<(String, String, String, String)> {
     // ttf-parser reads the 'name' table. We want Family (id 1 or 16),
     // Subfamily/Style (id 2 or 17), and Full Name (id 4) with preference
     // for English/Unicode records.
     let face = ttf_parser::Face::parse(bytes, 0).ok()?;
-    let names = face.names();
-
-    let mut family = String::new();
-    let mut style = String::new();
-    let mut full = String::new();
-    for i in 0..names.len() {
-        let Some(name) = names.get(i) else { continue };
-        let Some(s) = name.to_string() else { continue };
-        match name.name_id {
-            1 if family.is_empty() => family = s.clone(),
-            2 if style.is_empty() => style = s.clone(),
-            4 if full.is_empty() => full = s.clone(),
-            16 => family = s.clone(),
-            17 => style = s.clone(),
-            _ => {}
+    // A file can have its names in many languages, in any order. "Bold" has to be
+    // known as such, so English comes first.
+    let named = |id: u16| {
+        let mut other = None;
+        for name in face.names().into_iter().filter(|name| name.name_id == id) {
+            let Some(text) = name.to_string().filter(|text| !text.is_empty()) else { continue };
+            let windows = name.platform_id == ttf_parser::PlatformId::Windows;
+            if !windows || name.language_id & 0x3ff == 0x09 {
+                return Some(text);
+            }
+            other.get_or_insert(text);
         }
-    }
+        other
+    };
+    let mut family = named(16).or_else(|| named(1)).unwrap_or_default();
+    let mut style = named(17).or_else(|| named(2)).unwrap_or_default();
+    let mut full = named(4).unwrap_or_default();
+    let ps_name = named(6).unwrap_or_default();
     if family.is_empty() && full.is_empty() {
         return None;
     }
@@ -116,7 +120,7 @@ fn parse_font_names(bytes: &[u8]) -> Option<(String, String, String)> {
     if full.is_empty() {
         full = format!("{} {}", family, style);
     }
-    Some((family, style, full))
+    Some((family, style, full, ps_name))
 }
 
 fn is_font_file(path: &Path) -> bool {
@@ -131,6 +135,23 @@ fn is_font_file(path: &Path) -> bool {
 
 #[tauri::command]
 pub fn font_list_system() -> Result<Vec<FontInfo>> {
+    Ok(system_fonts().to_vec())
+}
+
+/// Every font text can be drawn with: ones added in the app, then installed ones.
+pub fn usable_fonts() -> Vec<FontInfo> {
+    let mut all = load_imported_index().unwrap_or_default();
+    all.extend_from_slice(system_fonts());
+    all
+}
+
+/// Reading every font file takes a while, so it is done once.
+fn system_fonts() -> &'static [FontInfo] {
+    static FOUND: once_cell::sync::OnceCell<Vec<FontInfo>> = once_cell::sync::OnceCell::new();
+    FOUND.get_or_init(scan_system_fonts)
+}
+
+fn scan_system_fonts() -> Vec<FontInfo> {
     let mut out: Vec<FontInfo> = Vec::new();
     for dir in system_font_dirs() {
         if !dir.exists() {
@@ -146,7 +167,7 @@ pub fn font_list_system() -> Result<Vec<FontInfo>> {
                 continue;
             }
             let Ok(bytes) = fs::read(p) else { continue };
-            let Some((family, style, full)) = parse_font_names(&bytes) else {
+            let Some((family, style, full, ps_name)) = parse_font_names(&bytes) else {
                 continue;
             };
             let file_name = p
@@ -162,13 +183,14 @@ pub fn font_list_system() -> Result<Vec<FontInfo>> {
                 file_name,
                 path: p.to_string_lossy().to_string(),
                 source: "system".to_string(),
+                ps_name,
             });
         }
     }
     // Dedup by family+style, favoring first occurrence.
     out.sort_by(|a, b| a.family.cmp(&b.family).then_with(|| a.style.cmp(&b.style)));
     out.dedup_by(|a, b| a.family == b.family && a.style == b.style);
-    Ok(out)
+    out
 }
 
 #[tauri::command]
@@ -256,7 +278,7 @@ pub async fn font_import_file(app: AppHandle) -> Result<Option<FontInfo>> {
     };
 
     let bytes = fs::read(&src)?;
-    let Some((family, style, full)) = parse_font_names(&bytes) else {
+    let Some((family, style, full, ps_name)) = parse_font_names(&bytes) else {
         return Err(AppError::InvalidArgument("not a valid font file".into()));
     };
     let id = Uuid::new_v4().to_string();
@@ -277,6 +299,7 @@ pub async fn font_import_file(app: AppHandle) -> Result<Option<FontInfo>> {
         file_name: dst_name,
         path: dst.to_string_lossy().to_string(),
         source: "imported".to_string(),
+        ps_name,
     };
     let mut list = load_imported_index()?;
     list.push(info.clone());
@@ -335,12 +358,13 @@ pub fn font_subset(bytes: Vec<u8>, codepoints: Vec<u32>) -> Result<Vec<u8>> {
     // them from `remapper.get(old_gid)`.
     let mut remapper = subsetter::GlyphRemapper::new();
     remapper.remap(0);
+    let mut letters = std::collections::BTreeMap::new();
     for cp in codepoints {
         let Some(c) = char::from_u32(cp) else {
             continue;
         };
         if let Some(gid) = face.glyph_index(c) {
-            remapper.remap(gid.0);
+            letters.insert(cp, remapper.remap(gid.0));
         }
     }
 
@@ -349,7 +373,69 @@ pub fn font_subset(bytes: Vec<u8>, codepoints: Vec<u32>) -> Result<Vec<u8>> {
     let subset = subsetter::subset(&bytes, 0, &remapper)
         .map_err(|e| AppError::Other(anyhow::anyhow!("subsetter: {e}")))?;
 
-    Ok(subset.to_vec())
+    Ok(complete_font(&subset, &bytes, &letters).unwrap_or(subset))
+}
+
+/// The subsetter leaves out the tables that say which letter is which glyph and
+/// what the font is called. Without them nothing can draw new text with the
+/// subset, so they are put back.
+fn complete_font(
+    subset: &[u8],
+    original: &[u8],
+    letters: &std::collections::BTreeMap<u32, u16>,
+) -> Option<Vec<u8>> {
+    use ttf_parser::{RawFace, Tag};
+    let cut = RawFace::parse(subset, 0).ok()?;
+    let full = RawFace::parse(original, 0).ok()?;
+    let mut tables: std::collections::BTreeMap<[u8; 4], Vec<u8>> = cut
+        .table_records
+        .into_iter()
+        .filter_map(|r| Some((r.tag.to_bytes(), cut.table(r.tag)?.to_vec())))
+        .collect();
+    let copy = |tag: &[u8; 4]| full.table(Tag::from_bytes(tag)).map(<[u8]>::to_vec);
+    for tag in [b"OS/2", b"name"] {
+        if let Some(table) = copy(tag) {
+            tables.entry(*tag).or_insert(table);
+        }
+    }
+    if let Some(mut post) = copy(b"post").filter(|t| t.len() >= 32) {
+        // Version 3 has no glyph names, which would be those of the full font.
+        post.truncate(32);
+        post[..4].copy_from_slice(&0x0003_0000_u32.to_be_bytes());
+        tables.insert(*b"post", post);
+    }
+
+    // One table for Windows, full Unicode, in format 12: first letter, last
+    // letter, glyph.
+    let groups = letters.len() as u32;
+    let mut cmap: Vec<u8> = vec![0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12, 0, 12, 0, 0];
+    let header = [16 + 12 * groups, 0, groups];
+    let rows = letters.iter().flat_map(|(c, glyph)| [*c, *c, u32::from(*glyph)]);
+    cmap.extend(header.into_iter().chain(rows).flat_map(u32::to_be_bytes));
+    tables.insert(*b"cmap", cmap);
+
+    let sum = |data: &[u8]| {
+        data.chunks(4).fold(0_u32, |total, part| {
+            let mut word = [0; 4];
+            word[..part.len()].copy_from_slice(part);
+            total.wrapping_add(u32::from_be_bytes(word))
+        })
+    };
+    let count = tables.len() as u16;
+    let power = count.ilog2() as u16;
+    let mut out = subset.get(..4)?.to_vec();
+    out.extend([count, 16 << power, power, 16 * count - (16 << power)].into_iter().flat_map(u16::to_be_bytes));
+    let mut at = 12 + 16 * u32::from(count);
+    for (tag, data) in &tables {
+        out.extend(tag);
+        out.extend([sum(data), at, data.len() as u32].into_iter().flat_map(u32::to_be_bytes));
+        at += (data.len() as u32).next_multiple_of(4);
+    }
+    for data in tables.values() {
+        out.extend(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    Some(out)
 }
 
 /// Session 4: which of `codepoints` does this font have NO glyph for?
@@ -440,6 +526,15 @@ fn _manager_import() {
 
 #[cfg(test)]
 mod tests {
+    /// Georgia Bold has its names in Catalan first.
+    #[test]
+    #[cfg(windows)]
+    fn a_style_is_read_in_english() {
+        let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\georgiab.ttf") else { return };
+        let (family, style, _, ps_name) = super::parse_font_names(&bytes).expect("a font");
+        assert_eq!((&*family, &*style, &*ps_name), ("Georgia", "Bold", "Georgia-Bold"));
+    }
+
     use super::*;
     use std::path::PathBuf;
 
@@ -518,43 +613,23 @@ mod tests {
         );
     }
 
-    /// Session 4 DOCUMENTED LIMITATION (found live by the rewritten
-    /// strict smoke): the Typst subsetter DROPS the cmap table — it
-    /// was built for Typst's PDF writer, which maps text→glyphs from
-    /// the ORIGINAL font and never consults the subset's cmap. OUR
-    /// engine bake encodes through the payload's own cmap
-    /// (encode_cids → face.glyph_index), so a font_subset output is
-    /// unusable as an engine payload: every glyph is unmappable,
-    /// ensure_replacement_text_encodable refuses, and the save
-    /// degrades to pd-lib. The pre-Session-4 G2 path could therefore
-    /// NEVER actually bake an embedded font live — full-font unit
-    /// tests and the fallback-tolerant G2 driver hid it.
-    ///
-    /// The shipping mitigation lives in subsetAndPack
-    /// (pdfEngineBake.ts): post-subset font_coverage check → full-font
-    /// embed + font.subset_failed_full_embed (info) when mappings are
-    /// lost. WHEN THIS TEST STARTS FAILING (a future subsetter keeps
-    /// cmap), remove the TS full-embed fallback and flip this pin.
     #[test]
-    fn subset_loses_cmap_documented_limitation() {
-        let fontpath = repo_root()
-            .join("scripts")
-            .join("fonts")
-            .join("NotoSans-Regular.ttf");
-        if !fontpath.exists() {
-            eprintln!("skipping: NotoSans not present");
-            return;
-        }
-        let bytes = fs::read(&fontpath).expect("read font");
-        let text = "Hello subset";
-        let codepoints: Vec<u32> = text.chars().map(|c| c as u32).collect();
-        let subset = font_subset(bytes, codepoints.clone()).expect("subset");
-        let missing = font_coverage(subset, codepoints).expect("coverage check");
-        assert!(
-            !missing.is_empty(),
-            "font_subset now PRESERVES cmap — remove the full-embed fallback in \
-             subsetAndPack (pdfEngineBake.ts) and flip this pin"
-        );
+    fn a_subset_can_draw_its_letters_and_knows_its_name() {
+        let path = repo_root().join("scripts").join("fonts").join("NotoSans-Regular.ttf");
+        let full = fs::read(&path).expect("read font");
+        let letters: Vec<u32> = "Hello \u{141}\u{f3}d\u{17a}".chars().map(u32::from).collect();
+        let subset = font_subset(full.clone(), letters.clone()).expect("subset");
+        assert!(subset.len() < full.len() / 10, "{} bytes", subset.len());
+        assert_eq!(font_coverage(subset.clone(), letters).expect("coverage"), Vec::<u32>::new());
+        assert_eq!(font_coverage(subset.clone(), vec![0x5a]).expect("coverage"), vec![0x5a]);
+
+        let (family, _, _, ps_name) = parse_font_names(&subset).expect("names");
+        assert_eq!((family.as_str(), ps_name.as_str()), ("Noto Sans", "NotoSans-Regular"));
+        let width = |font: &[u8]| {
+            let face = ttf_parser::Face::parse(font, 0).expect("font");
+            face.glyph_hor_advance(face.glyph_index('\u{141}').expect("glyph"))
+        };
+        assert_eq!(width(&subset), width(&full));
     }
 
     /// Pure-Latin subset should be tiny — a handful of ASCII glyphs only.

@@ -2,7 +2,10 @@ import { useEffect, useState, useCallback, useRef } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
+import { useUIStore } from '../../stores/uiStore'
 import type { PdfFormatState } from './index'
+import { fieldIsOnTop } from './formFieldStacking'
+import { fabricObjectsOf } from '../../services/pdfManualRedactions'
 import { tryEvaluateCalc, type CalcContext } from '../../services/pdfFormsCalc'
 import { validateFieldValue, type FormFieldValidation } from '../../services/pdfForms'
 
@@ -22,12 +25,16 @@ interface FormFieldRendererProps {
   zoom: number
   pageWidth: number
   pageHeight: number
+  /** Rotation the user added on top of the page's own. */
+  rotation?: number
 }
 
 interface FormField {
   fieldName: string
   fieldType: 'Tx' | 'Btn' | 'Ch'
   fieldValue: string | boolean | null
+  /** The page shows the value by itself. */
+  isDrawn: boolean
   /** Per-widget on-state value. Different from `fieldValue` for radio
    *  groups: every radio in the group shares one fieldValue (the
    *  group's selection) but each widget has its own buttonValue (the
@@ -35,13 +42,26 @@ interface FormField {
    *  selected). pdf.js exposes this as `ann.buttonValue` on individual
    *  Btn widgets. Used to give each radio in a group a unique testid. */
   buttonValue: string | null
+  /** The value a check box has when it is ticked. Files use any name here. */
+  exportValue: string | null
+  /** Box on the page as shown at zoom 1, top-left origin. */
+  box: { x: number; y: number; width: number; height: number }
   rect: number[]
   isCheckbox: boolean
   isRadioButton: boolean
   isMultiline: boolean
   options: Array<{ displayValue: string; exportValue: string }>
   radioGroupName: string | null
-  pageHeightPts: number
+}
+
+/** Above the drawing layer (1) and the paragraph boxes (5). */
+const FIELD_ON_TOP_Z = 6
+
+/** A file may call "ticked" anything: Yes, On, 1, Choice1. */
+function isTicked(value: string | boolean | null, exportValue: string | null): boolean {
+  if (typeof value === 'boolean') return value
+  if (!value || value === 'Off') return false
+  return exportValue === null || value === exportValue
 }
 
 export default function FormFieldRenderer({
@@ -50,15 +70,25 @@ export default function FormFieldRenderer({
   pdfDoc,
   zoom,
   pageWidth,
-  pageHeight
+  pageHeight,
+  rotation = 0,
 }: FormFieldRendererProps) {
   const [fields, setFields] = useState<FormField[]>([])
   const loadIdRef = useRef(0)
 
   // Get current form values from the store
   const formValues = useFormatStore(
-    (s) => (s.data[tabId] as PdfFormatState | undefined)?.pages[pageIndex]?.formValues
+    (s) => (s.data[tabId] as PdfFormatState | undefined)?.pages.find((p) => p.pageIndex === pageIndex)?.formValues
   )
+
+  // The drawing layer sits above this one, so a field only gets the mouse when
+  // it is lifted over it. `formFieldStacking.ts` has the rule.
+  const tool = useUIStore((s) => s.tool)
+  const readMode = useUIStore((s) => s.readMode)
+  const fabricJSON = useFormatStore(
+    (s) => (s.data[tabId] as PdfFormatState | undefined)?.pages.find((p) => p.pageIndex === pageIndex)?.fabricJSON ?? null,
+  )
+  const drawnObjects = fabricObjectsOf(fabricJSON)
 
   // D2: pull validations once per render. Empty / undefined → no
   // field is constrained, validateFieldValue returns valid:true on
@@ -80,8 +110,9 @@ export default function FormFieldRenderer({
         const page = await pdfDoc.getPage(pageIndex + 1)
         if (cancelled) { page.cleanup(); return }
 
-        const viewport = page.getViewport({ scale: 1 })
-        const pageHeightPts = viewport.height
+        // Same viewport the page is drawn with, so fields also land right on
+        // turned pages and on pages that don't start at 0,0.
+        const viewport = page.getViewport({ scale: 1, rotation: (page.rotate + rotation) % 360 })
 
         const annotations = await page.getAnnotations()
         if (cancelled) { page.cleanup(); return }
@@ -94,11 +125,20 @@ export default function FormFieldRenderer({
           const fieldType = ann.fieldType as 'Tx' | 'Btn' | 'Ch'
           if (!['Tx', 'Btn', 'Ch'].includes(fieldType)) continue
 
+          const [ax, ay, bx, by] = viewport.convertToViewportRectangle(ann.rect)
           widgetFields.push({
             fieldName: ann.fieldName,
             fieldType,
             fieldValue: ann.fieldValue ?? null,
+            isDrawn: !!ann.hasAppearance,
             buttonValue: typeof ann.buttonValue === 'string' ? ann.buttonValue : null,
+            exportValue: typeof ann.exportValue === 'string' ? ann.exportValue : null,
+            box: {
+              x: Math.min(ax, bx),
+              y: Math.min(ay, by),
+              width: Math.abs(bx - ax),
+              height: Math.abs(by - ay),
+            },
             rect: ann.rect,
             isCheckbox: !!ann.checkBox,
             isRadioButton: !!ann.radioButton,
@@ -108,7 +148,6 @@ export default function FormFieldRenderer({
               exportValue: typeof opt === 'string' ? opt : (opt.exportValue || opt.displayValue || '')
             })),
             radioGroupName: ann.radioButton ? ann.fieldName : null,
-            pageHeightPts
           })
         }
 
@@ -131,14 +170,16 @@ export default function FormFieldRenderer({
       cancelled = true
       window.clearTimeout(handle)
     }
-  }, [pdfDoc, pageIndex])
+  }, [pdfDoc, pageIndex, rotation])
 
   const updateField = useCallback(
     (fieldName: string, value: string | boolean) => {
       useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => {
         // 1. Apply the user's direct edit first.
+        // `pages` can be in another order than the pages in the file.
+        const place = prev.pages.findIndex((p) => p.pageIndex === pageIndex)
         const nextPages = prev.pages.map((p, i) =>
-          i === pageIndex
+          i === place
             ? { ...p, formValues: { ...(p.formValues || {}), [fieldName]: value } }
             : p,
         )
@@ -188,7 +229,7 @@ export default function FormFieldRenderer({
             // reference fields cross-page. Walk pages and update the
             // first one that already has this field name in formValues
             // OR has no entry yet (defaults to current active page).
-            let targetPageIdx = pageIndex
+            let targetPageIdx = place
             for (let i = 0; i < pages.length; i++) {
               if (pages[i].formValues && (pages[i].formValues as Record<string, unknown>)[calcField] !== undefined) {
                 targetPageIdx = i
@@ -222,19 +263,30 @@ export default function FormFieldRenderer({
         left: 0,
         width: pageWidth,
         height: pageHeight,
+        // No zIndex here: it would keep every field under the drawing layer.
         pointerEvents: 'none',
-        zIndex: 1
       }}
     >
       {fields.map((field) => {
-        const cssX = field.rect[0] * zoom
-        const cssY = (field.pageHeightPts - field.rect[3]) * zoom
-        const cssWidth = (field.rect[2] - field.rect[0]) * zoom
-        const cssHeight = (field.rect[3] - field.rect[1]) * zoom
+        const cssX = field.box.x * zoom
+        const cssY = field.box.y * zoom
+        const cssWidth = field.box.width * zoom
+        const cssHeight = field.box.height * zoom
+        const onTop = fieldIsOnTop(
+          { x: cssX, y: cssY, width: cssWidth, height: cssHeight },
+          tool,
+          readMode,
+          drawnObjects,
+        )
 
         // Determine current value: store override > original PDF value
         const storeValue = formValues?.[field.fieldName]
         const currentValue = storeValue !== undefined ? storeValue : field.fieldValue
+        // The page has the old text. Show it only there, and cover it once the
+        // field is in use, or both texts would be on top of each other.
+        const textClass = !field.isDrawn
+          ? 'pdf-form-field'
+          : storeValue === undefined ? 'pdf-form-field pdf-field-as-drawn' : 'pdf-form-field pdf-field-changed'
 
         const fieldStyle: React.CSSProperties = {
           position: 'absolute',
@@ -243,6 +295,7 @@ export default function FormFieldRenderer({
           width: cssWidth,
           height: cssHeight,
           pointerEvents: 'auto',
+          zIndex: onTop ? FIELD_ON_TOP_Z : 1,
           boxSizing: 'border-box',
           border: 'none',
           outline: 'none',
@@ -282,7 +335,7 @@ export default function FormFieldRenderer({
                   resize: 'none',
                   overflow: 'hidden'
                 }}
-                className="pdf-form-field"
+                className={textClass}
                 data-testid={`form-${field.fieldName}`}
                 data-field-name={field.fieldName}
                 data-field-type="text-multiline"
@@ -298,7 +351,7 @@ export default function FormFieldRenderer({
               key={field.fieldName}
               type="text"
               style={validatedFieldStyle}
-              className="pdf-form-field"
+              className={textClass}
               data-testid={`form-${field.fieldName}`}
               data-field-name={field.fieldName}
               data-field-type="text"
@@ -312,7 +365,7 @@ export default function FormFieldRenderer({
 
         if (field.fieldType === 'Btn') {
           if (field.isCheckbox) {
-            const checked = typeof currentValue === 'boolean' ? currentValue : currentValue === 'Yes' || currentValue === 'On'
+            const checked = isTicked(currentValue, field.exportValue)
             return (
               <div
                 key={field.fieldName}
@@ -415,7 +468,7 @@ export default function FormFieldRenderer({
                 // runtime and restores OS default styling for date inputs.
                 WebkitAppearance: 'auto' as unknown as React.CSSProperties['WebkitAppearance']
               }}
-              className="pdf-form-field"
+              className={textClass}
               data-testid={`form-${field.fieldName}`}
               data-field-name={field.fieldName}
               data-field-type="dropdown"
@@ -444,6 +497,16 @@ export default function FormFieldRenderer({
           background: rgba(173, 216, 255, 0.3) !important;
           box-shadow: 0 0 0 1.5px #3b82f6 !important;
           outline: none !important;
+        }
+        .pdf-field-as-drawn:not(:focus) {
+          color: transparent !important;
+        }
+        .pdf-field-as-drawn option {
+          color: #000;
+        }
+        .pdf-form-field.pdf-field-as-drawn:focus,
+        .pdf-form-field.pdf-field-changed {
+          background: #eff7ff !important;
         }
       `}</style>
     </div>

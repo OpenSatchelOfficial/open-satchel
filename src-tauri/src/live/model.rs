@@ -35,6 +35,25 @@ pub enum TextAlign {
     Justify,
 }
 
+/// Part of a paragraph. What is not set is the same as in the paragraph.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StyledRun {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strikethrough: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ParagraphEdit {
     #[serde(rename = "paragraphId")]
@@ -92,25 +111,24 @@ pub struct ParagraphEdit {
         skip_serializing_if = "Option::is_none"
     )]
     pub position_delta: Option<PositionDelta>,
-    /// G2: opaque key into [`EditModel::embedded_fonts`]. When set, the
-    /// bake stage routes this edit through the embedded TrueType path
-    /// (Type0 + CIDFontType2 + Identity-H CID encoding) instead of the
-    /// Standard 14 Type1 path. Frontend computes the key per
-    /// (family, bold, italic) tuple — e.g. `"calibri-regular"`,
-    /// `"calibri-bold"`. None → falls through to Standard 14 family
-    /// detection.
-    #[serde(
-        default,
-        rename = "customFontId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub custom_font_id: Option<String>,
+    /// Pieces with their own look, when the text does not have just one. They
+    /// spell out `new_text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<StyledRun>,
+    /// The same for `original_text`. With both of them an edit in place knows
+    /// which piece of a line the new text belongs to.
+    #[serde(default, rename = "sourceRuns", skip_serializing_if = "Vec::is_empty")]
+    pub source_runs: Vec<StyledRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct PageEdits {
     #[serde(default)]
     pub paragraphs: Vec<ParagraphEdit>,
+    /// How far the page was turned, in degrees, when the boxes were measured.
+    /// Without it they are measured on the page as the file shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -123,42 +141,10 @@ pub struct EditModel {
     pub pages: HashMap<u32, PageEdits>,
     #[serde(default)]
     pub version: u64,
-    /// G2: pool of embedded TrueType font payloads, keyed by the
-    /// `custom_font_id` set on each edit. The bake stage looks up the
-    /// payload here, parses its TTF tables, encodes text as 2-byte
-    /// CIDs (Identity-H), and hands the bytes off to the writer for
-    /// /FontFile2 emission.
-    ///
-    /// Frontend pre-resolves each unique non-Standard-14
-    /// (family, bold, italic) tuple via `pdfFontResolution.resolveSystemFont`
-    /// then `font_subset` (the Tauri Typst-subsetter command) before
-    /// packing the bytes here.
-    ///
-    /// Empty / missing → bake operates in Standard-14-only mode.
-    #[serde(default, rename = "embeddedFonts")]
-    pub embedded_fonts: HashMap<String, EmbeddedFont>,
-}
-
-/// G2: serialization-friendly form of an embedded font payload that
-/// rides inside [`EditModel`]. Mirrors
-/// [`crate::pdf_engine::types::EmbeddedFontPayload`] but lives in
-/// `live::model` because EditModel is the canonical session-state
-/// type. Bake converts these to the writer-side payload before
-/// emitting the /FontFile2 chain.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct EmbeddedFont {
-    /// TrueType bytes — already subsetted by `font_subset` so the
-    /// payload is the smallest valid font that maps every codepoint
-    /// the edits using this font_id touch.
-    pub bytes: Vec<u8>,
-    /// PostScript-style font name to use as `/BaseFont` (with or
-    /// without the AAAAAA+ subset prefix; writer normalizes).
-    #[serde(rename = "postscriptName")]
-    pub postscript_name: String,
-    #[serde(default)]
-    pub bold: bool,
-    #[serde(default)]
-    pub italic: bool,
+    /// What to draw text in when its font is not known: "Helvetica",
+    /// "TimesRoman" or "Courier", as chosen in the toolbar.
+    #[serde(rename = "fallbackFont", default, skip_serializing_if = "Option::is_none")]
+    pub fallback_font: Option<String>,
 }
 
 /// The granular change units that flow from the frontend to Rust.
@@ -274,7 +260,8 @@ mod tests {
             item_indices: vec![],
             item_original_texts: vec![],
             position_delta: None,
-            custom_font_id: None,
+            runs: vec![],
+            source_runs: vec![],
         }
     }
 

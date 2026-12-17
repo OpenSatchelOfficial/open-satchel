@@ -34,19 +34,24 @@ export default function Toolbar({ extraRight }: { extraRight?: ReactNode } = {})
   // up the new strings the moment the user switches language.
   useLocale()
 
-  // Reactive undo/redo button enable state. Reads stack lengths from
-  // historyStore via a Zustand subscription so the buttons enable
-  // and disable in real time as the user makes / unwinds edits.
-  const [canUndo, setCanUndo] = useState(useHistoryStore.getState().undoStack.length > 0)
-  const [canRedo, setCanRedo] = useState(useHistoryStore.getState().redoStack.length > 0)
+  // Reactive undo/redo button enable state, SCOPED to the active tab so
+  // the buttons reflect what Ctrl+Z will actually do for the current
+  // document (undo/redo is per-tab since §9m). Subscribe to both the
+  // history store (edits) and the tab store (active-tab switches).
+  const activeTabIdOf = () => useTabStore.getState().activeTabId ?? undefined
+  const [canUndo, setCanUndo] = useState(useHistoryStore.getState().canUndo(activeTabIdOf()))
+  const [canRedo, setCanRedo] = useState(useHistoryStore.getState().canRedo(activeTabIdOf()))
   useEffect(() => {
     const update = () => {
       const s = useHistoryStore.getState()
-      setCanUndo(s.undoStack.length > 0)
-      setCanRedo(s.redoStack.length > 0)
+      const tab = activeTabIdOf()
+      setCanUndo(s.canUndo(tab))
+      setCanRedo(s.canRedo(tab))
     }
     update()
-    return useHistoryStore.subscribe(update)
+    const unsubHistory = useHistoryStore.subscribe(update)
+    const unsubTabs = useTabStore.subscribe(update)
+    return () => { unsubHistory(); unsubTabs() }
   }, [])
 
   return (

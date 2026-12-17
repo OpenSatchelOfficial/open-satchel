@@ -108,15 +108,20 @@ export interface SaveNotice {
  *  WebView2 SILENTLY SUPPRESSES in the packaged production build, so a
  *  destructive-action warning (e.g. the redaction "no undo" prompt) would
  *  never appear for users. The promise-based requestConfirm stores `resolve`
- *  here; the <ConfirmModal> renders it and calls resolveConfirm(true|false). */
+ *  here; the <ConfirmModal> renders it and calls resolveConfirm(true|false).
+ *  requestChoice adds a third button, which answers 'other'. */
+export type ConfirmAnswer = 'confirm' | 'other' | 'cancel'
+
 export interface ConfirmDialogState {
   title: string
   message: string
   confirmLabel: string
   cancelLabel: string
+  /** Label of the optional button between cancel and confirm. */
+  otherLabel?: string
   /** 'danger' = destructive/irreversible (red confirm button). */
   tone: 'warn' | 'danger'
-  resolve: (ok: boolean) => void
+  resolve: (answer: ConfirmAnswer) => void
 }
 
 export interface UIState {
@@ -138,7 +143,6 @@ export interface UIState {
   selectedStamp: number
   textStampTemplate: string
   initials: string
-  searchVisible: boolean
   theme: ThemeName
   /** Redesign-v2 accent picker. Defaults to amber. */
   accent: AccentName
@@ -152,6 +156,8 @@ export interface UIState {
   commandPaletteOpen: boolean
   findReplaceOpen: boolean
   findReplaceMode: 'find' | 'replace'
+  /** Goes up on every open request, so the field takes focus again. */
+  findFocusRequest: number
   autoSaveEnabled: boolean
   autoSaveInterval: number
   autoSaveStatus: 'idle' | 'saving' | 'saved'
@@ -170,11 +176,6 @@ export interface UIState {
   // when the original embedded font can't be re-used. Kept in sync with
   // pdf-lib StandardFonts names.
   fallbackFontFamily: 'Helvetica' | 'TimesRoman' | 'Courier'
-  /** §3: embed the installed file for office-suite font names
-   *  (Arial/Calibri/Cambria/…) on an exact match instead of
-   *  substituting Standard-14 metrics in the overlay bake. Default false
-   *  (compact Standard-14 output); on trades file size for exact fidelity. */
-  embedInstalledFonts: boolean
   /** When true, every committing save wipes document metadata (the /Info
    *  dict — title/author/subject/keywords/creator/producer/dates — and the
    *  XMP /Metadata packet). Surfaced as an optional checkbox beside the

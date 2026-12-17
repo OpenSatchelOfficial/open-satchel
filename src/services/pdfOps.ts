@@ -3,6 +3,11 @@
 // and batch automation. Nothing in here touches the DOM or stores.
 
 import { PDFDocument, PDFName, PDFDict, PDFArray, PDFString, PDFNumber, PDFRawStream, PDFRef, rgb, degrees, StandardFonts } from 'pdf-lib'
+import { PAGE_CANVAS } from './pageCanvas'
+import { pdfText, pdfUrl } from './pdfStrings'
+import { fileOfPages, pruneUnreachablePdfObjects } from './copyPages'
+
+export { pruneUnreachablePdfObjects }
 
 // ---------- Metadata ----------
 
@@ -131,39 +136,15 @@ export interface SanitizeOptions {
   stripNamedDestinations?: boolean
 }
 
-function pruneUnreachablePdfObjects(doc: PDFDocument): void {
-  const ctx = doc.context as any
-  const reachable = new Set<string>()
-
-  const visit = (obj: unknown): void => {
-    if (!obj) return
-    if (obj instanceof PDFRef) {
-      const key = obj.toString()
-      if (reachable.has(key)) return
-      reachable.add(key)
-      try { visit(ctx.lookup(obj)) } catch { /* tolerate dangling refs */ }
-      return
-    }
-    if (obj instanceof PDFDict) {
-      for (const [, value] of obj.entries()) visit(value)
-      return
-    }
-    if (obj instanceof PDFArray) {
-      for (let i = 0; i < obj.size(); i++) visit(obj.get(i))
-      return
-    }
-    const dict = (obj as { dict?: unknown }).dict
-    if (dict instanceof PDFDict) visit(dict)
-  }
-
-  visit(ctx.trailerInfo.Root)
-  visit(ctx.trailerInfo.Info)
-  visit(ctx.trailerInfo.Encrypt)
-  visit(ctx.trailerInfo.ID)
-
-  for (const [ref] of ctx.enumerateIndirectObjects() as [PDFRef, unknown][]) {
-    if (!reachable.has(ref.toString())) ctx.delete(ref)
-  }
+/** `sanitizePdf` takes out everything it is not told to leave. */
+export const STRIP_NOTHING: SanitizeOptions = {
+  stripMetadata: false,
+  stripXmp: false,
+  stripJavaScript: false,
+  stripAttachments: false,
+  stripHiddenLayers: false,
+  stripOutlines: false,
+  stripNamedDestinations: false,
 }
 
 /** Deep sanitize — remove hidden info from PDF catalog for privacy/compliance */
@@ -256,10 +237,7 @@ export async function splitPdf(bytes: Uint8Array, ranges: SplitRange[]): Promise
     const e = Math.min(total, r.end)
     if (e < s) continue
     const indices = Array.from({ length: e - s + 1 }, (_, i) => s - 1 + i)
-    const dest = await PDFDocument.create()
-    const copied = await dest.copyPages(source, indices)
-    for (const p of copied) dest.addPage(p)
-    out.push(await dest.save())
+    out.push(await (await fileOfPages(source, indices)).save())
   }
   return out
 }
@@ -293,7 +271,7 @@ export async function setPageLabels(bytes: Uint8Array, ranges: PageLabelRange[])
   for (const r of ranges) {
     const dict = PDFDict.withContext(context)
     dict.set(PDFName.of('S'), PDFName.of(r.style))
-    if (r.prefix) dict.set(PDFName.of('P'), PDFString.of(r.prefix))
+    if (r.prefix) dict.set(PDFName.of('P'), pdfText(r.prefix))
     if (r.start !== undefined) dict.set(PDFName.of('St'), PDFNumber.of(r.start))
     nums.push(PDFNumber.of(r.from))
     nums.push(dict)
@@ -319,6 +297,7 @@ export interface BatesOptions {
   skipEven?: boolean     // skip even pages
   skipPages?: number[]   // specific 0-based page indices to skip
   ranges?: { from: number; to: number; start?: number }[] // restart numbering at range boundaries
+  pageOrder?: number[]   // the pages to count, in reading order, when that is not the order in the file
 }
 
 export async function applyBatesNumbering(bytes: Uint8Array, opts: BatesOptions = {}): Promise<Uint8Array> {
@@ -326,7 +305,8 @@ export async function applyBatesNumbering(bytes: Uint8Array, opts: BatesOptions 
   const skipSet = new Set(opts.skipPages || [])
   const doc = await PDFDocument.load(bytes)
   const font = await doc.embedFont(StandardFonts.Helvetica)
-  const pages = doc.getPages()
+  const inFile = doc.getPages()
+  const pages = opts.pageOrder?.map((index) => inFile[index]) ?? inFile
 
   // Build a counter map: for each page, what number should it get?
   let counter = start
@@ -404,7 +384,7 @@ export async function addHyperlinks(bytes: Uint8Array, links: HyperlinkSpec[]): 
     const action = PDFDict.withContext(ctx)
     action.set(PDFName.of('Type'), PDFName.of('Action'))
     action.set(PDFName.of('S'), PDFName.of('URI'))
-    action.set(PDFName.of('URI'), PDFString.of(link.url))
+    action.set(PDFName.of('URI'), pdfUrl(link.url))
     linkDict.set(PDFName.of('A'), action)
     const annotRef = ctx.register(linkDict)
     let annots = page.node.get(PDFName.of('Annots')) as PDFArray | undefined
@@ -535,7 +515,7 @@ export async function pdfToImages(bytes: Uint8Array, opts: { scale?: number } = 
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
     canvas.height = viewport.height
-    const ctx = canvas.getContext('2d')!
+    const ctx = canvas.getContext('2d', PAGE_CANVAS)!
     await page.render({ canvasContext: ctx, viewport }).promise
     const dataUrl = canvas.toDataURL('image/png')
     const b64 = dataUrl.substring(dataUrl.indexOf(',') + 1)

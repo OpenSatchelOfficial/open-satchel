@@ -21,7 +21,16 @@
 //   - For paragraphs where the original font is available (M2 font
 //     import), we skip the whiteout and use the real embedded font.
 
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib'
+import {
+  PDFDocument,
+  StandardFonts,
+  concatTransformationMatrix,
+  popGraphicsState,
+  pushGraphicsState,
+  rgb,
+  type PDFFont,
+  type PDFPage,
+} from 'pdf-lib'
 import fontkit from '@pdf-lib/fontkit'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import {
@@ -31,8 +40,19 @@ import {
   patchPageContentStreams,
   encodeTextToBytes,
 } from './contentStreamParser'
-import { primaryFamily, resolveSystemFont } from './pdfFontResolution'
+import {
+  builtInFamilyFor,
+  isStandard14Family,
+  primaryFamily,
+  resolveSystemFont,
+  UnencodableReplacementError,
+  WIDE_FONTS,
+  winAnsiUncoveredCodepoints,
+  type ResolvedFont,
+} from './pdfFontResolution'
 import type { PdfLayoutRole } from './pdfLayoutIntelligence'
+import type { ParagraphBox } from './pdfParagraphs'
+import { matrixFromView, operatorsInView, pointAt, type PageView } from './pdfPageView'
 import { substitutionDetail } from './saveDegradations'
 import type { SaveDegradationCollector } from './saveDegradations'
 
@@ -66,6 +86,9 @@ export interface ParagraphEdit {
    *  replacement text has room to draw, but the source whiteout must stay
    *  on the original glyph bounds or it can erase neighboring paragraphs. */
   maskBbox?: { x: number; y: number; width: number; height: number }
+  /** The box of the original text itself. `maskBbox` can be wider, to cover old
+   *  underlines, and must not decide which text is removed from the file. */
+  sourceBbox?: { x: number; y: number; width: number; height: number }
   /** Runtime marker for Add Text boxes created by the paragraph editor.
    *  These start with no source PDF glyphs, so save draws only the new
    *  text and never treats the box as an original paragraph to erase. */
@@ -152,10 +175,12 @@ export interface ParagraphEdit {
   /** User-visible post-save note when auto-layout was requested but
    *  blocked for a complex/ambiguous layout region. */
   layoutWarning?: string
-  /** True when the live editor detected hidden overflow in the fixed
-   *  paragraph box. Save clips the replacement text to the visible
-   *  box so reopening does not recluster a huge off-box paragraph. */
-  clipToBbox?: boolean
+  /** Set when a line is too long for the page even in a wider box: the width at
+   *  which save breaks it into more lines. No text is ever cut off. */
+  wrapAtWidth?: number
+  /** The box as it was before typing made `bbox` larger. Every change starts
+   *  from it again, so the box also shrinks back. */
+  grownFrom?: { x: number; y: number; width: number; height: number }
   /** True when the user changed any style field (fontSize, color,
    *  fontFamily, bold, italic, align) vs the paragraph's original
    *  pdfjs-detected values. Rewrite-safe style changes such as font
@@ -165,21 +190,19 @@ export interface ParagraphEdit {
   /** True when a style/layout edit needs a fresh draw path because it
    *  cannot be expressed by rewriting the existing text run in place. */
   requiresOverlay?: boolean
-  /** G2: opaque key into [`EngineEditModel.embeddedFonts`]. Set when
-   *  the paragraph uses a non-Standard-14 family AND the resolver
-   *  found a system font for it. The bake stage looks up the matching
-   *  payload + embeds the font as /FontFile2 + emits text as 2-byte
-   *  CIDs under Identity-H. Missing → bake falls through to Standard 14
-   *  (visible substitution, but the document still saves cleanly). */
-  customFontId?: string
   /** Rich-text character runs. When present and *mixed*, this is the
    *  source of truth for the paragraph's content + per-run character
    *  styling, and `newText` mirrors `runs.map(r => r.text).join('')`.
-   *  A mixed-run paragraph always saves via the overlay path (the true
-   *  in-place rewrite can't express more than one style per run). When
+   *  `runsNeedOverlay` says whether such text can be saved in place. When
    *  absent or uniform, the flat fields above drive rendering exactly as
    *  before. */
   runs?: StyledRun[]
+  /** The same for `originalText`, with every field filled in. Only there when the
+   *  words of the paragraph do not all look the same in the file. */
+  sourceRuns?: StyledRun[]
+  /** Distance between the lines in the file, as a multiple of the font size. A
+   *  redraw uses it unless the user chose a line spacing. */
+  sourceLineHeight?: number
 }
 
 /** Concatenated text of a run list — kept in sync with `edit.newText`. */
@@ -196,8 +219,151 @@ function runStyleKey(run: StyledRun, edit: ParagraphEdit): string {
     run.underline ?? edit.underline ?? false,
     run.strikethrough ?? edit.strikethrough ?? false,
     (run.color ?? edit.color ?? '').toLowerCase(),
-    run.fontSize ?? edit.fontSize ?? 0,
+    Math.round((run.fontSize ?? edit.fontSize ?? 0) * 100),
   ].join('|')
+}
+
+interface Letter {
+  c: string
+  look: string
+}
+
+function lettersPerLine(runs: StyledRun[], edit: ParagraphEdit): Letter[][] {
+  const lines: Letter[][] = [[]]
+  for (const run of runs) {
+    const look = runStyleKey(run, edit)
+    for (const c of run.text) {
+      if (c === '\n') lines.push([])
+      else lines[lines.length - 1].push({ c, look })
+    }
+  }
+  return lines
+}
+
+const isVisible = (letter: Letter): boolean => letter.c.trim() !== ''
+
+/** True when two lists of runs spell the same text and look the same. */
+export function runsLookTheSame(a: StyledRun[], b: StyledRun[], edit: ParagraphEdit): boolean {
+  if (concatRuns(a) !== concatRuns(b)) return false
+  const [before, after] = [lettersPerLine(a, edit).flat(), lettersPerLine(b, edit).flat()]
+  return before.every((letter, i) => !isVisible(letter) || letter.look === after[i].look)
+}
+
+/** True when a changed line has a look that the engine cannot give it in place.
+ *  It writes the new text into the piece next to it that looks the same, and
+ *  leaves the rest of the line as it is (`new_texts` in line_pieces.rs). */
+function lineNeedsOverlay(before: Letter[], after: Letter[]): boolean {
+  const shorter = Math.min(before.length, after.length)
+  let head = 0
+  while (head < shorter && before[head].c === after[head].c) head++
+  let tail = 0
+  while (tail < shorter - head && before[before.length - 1 - tail].c === after[after.length - 1 - tail].c) tail++
+  const oldEnd = before.length - tail
+  const newEnd = after.length - tail
+  const changed = (from: Letter[], to: Letter[]) =>
+    from.some((letter, i) => isVisible(letter) && letter.look !== to[i].look)
+  if (changed(before.slice(0, head), after) || changed(before.slice(oldEnd), after.slice(newEnd))) return true
+  const typed = after.slice(head, newEnd).filter(isVisible)
+  if (typed.length === 0) return false
+  const beside = [
+    before.slice(head, oldEnd).find(isVisible),
+    before.slice(0, head).reverse().find(isVisible),
+    before.slice(oldEnd).find(isVisible),
+  ]
+  return !beside.some((letter) => letter && typed.every((t) => t.look === letter.look))
+}
+
+/** True when the words of an edit look different from each other in a way that
+ *  only a redraw can show. A bold word that was bold in the file does not need
+ *  one: it stays what it is. */
+export function runsNeedOverlay(edit: ParagraphEdit): boolean {
+  const source = edit.sourceRuns
+  if (!source) return editCarriesRunStyling(edit)
+  const runs = edit.runs?.length ? edit.runs : [{ text: edit.newText }]
+  if (concatRuns(source) !== edit.originalText || concatRuns(runs) !== edit.newText) return true
+  const hasLines = [...source, ...runs, edit].some((r) => r.underline || r.strikethrough)
+  if (runsLookTheSame(source, runs, edit)) {
+    // Lines under the text are drawn apart from it, and do not move with it.
+    return hasLines && !!edit.positionDelta && (edit.positionDelta.dx !== 0 || edit.positionDelta.dy !== 0)
+  }
+  if (hasLines) return true
+  const before = lettersPerLine(source, edit)
+  const after = lettersPerLine(runs, edit)
+  if (after.length > before.length) {
+    // Extra lines all go in the font that the last line starts with.
+    const last = before.length - 1
+    const looks = [...before[last], ...after.slice(last).flat()].filter(isVisible).map((l) => l.look)
+    if (new Set(looks).size > 1) return true
+  }
+  return before.some((line, i) => lineNeedsOverlay(line, after[i] ?? []))
+}
+
+/** How the paragraph looks in the file, for an edit of it. */
+export function sourceLookOf(
+  para: Pick<ParagraphBox, 'runs' | 'bold' | 'italic' | 'color' | 'fontSize' | 'lines'> & { isNewTextBox?: boolean },
+): Pick<ParagraphEdit, 'sourceRuns' | 'sourceLineHeight'> {
+  if (para.isNewTextBox) return {}
+  const tops = (para.lines ?? []).map((line) => line.y + line.fontSize)
+  const steps = tops.slice(1).map((top, i) => (top - tops[i]) / para.fontSize).sort((a, b) => a - b)
+  const step = steps[steps.length >> 1]
+  return {
+    ...(para.runs?.length
+      ? {
+          sourceRuns: para.runs.map((run) => ({
+            text: run.text,
+            bold: run.bold ?? para.bold,
+            italic: run.italic ?? para.italic,
+            underline: run.underline ?? false,
+            strikethrough: run.strikethrough ?? false,
+            color: run.color ?? para.color,
+            fontSize: run.fontSize ?? para.fontSize,
+          })),
+        }
+      : {}),
+    ...(step >= 0.9 && step <= 2 ? { sourceLineHeight: Math.round(step * 1000) / 1000 } : {}),
+  }
+}
+
+/** The runs after part of their text is replaced. New text looks like the first
+ *  letter it stands in for. */
+export function replaceInRuns(
+  runs: StyledRun[],
+  changes: { start: number; end: number; text: string }[],
+): StyledRun[] {
+  const out: StyledRun[] = []
+  const add = (look: StyledRun | undefined, text: string) => {
+    if (!text) return
+    const last = out[out.length - 1]
+    const { text: _, ...style } = look ?? { text: '' }
+    const { text: __, ...before } = last ?? { text: '' }
+    if (last && JSON.stringify(before) === JSON.stringify(style)) last.text += text
+    else out.push({ ...style, text })
+  }
+  let at = 0
+  for (const run of runs) {
+    const end = at + run.text.length
+    let from = at
+    for (const change of changes) {
+      if (change.start >= at && change.start < end) {
+        add(run, run.text.slice(from - at, change.start - at))
+        add(run, change.text)
+      }
+      if (change.end > from && change.start < end) from = Math.min(end, change.end)
+    }
+    add(run, run.text.slice(from - at))
+    at = end
+  }
+  return out
+}
+
+/** Whether all of the text of a paragraph is bold, underlined and so on. */
+export function styleOfWholeText(
+  style: Pick<ParagraphEdit, 'bold' | 'italic' | 'underline' | 'strikethrough' | 'runs'>,
+): { bold: boolean; italic: boolean; underline: boolean; strikethrough: boolean } {
+  const runs = (style.runs ?? []).filter((run) => run.text.trim() !== '')
+  const all = (field: 'bold' | 'italic' | 'underline' | 'strikethrough') =>
+    runs.length > 0 ? runs.every((run) => run[field] ?? style[field] ?? false) : Boolean(style[field])
+  return { bold: all('bold'), italic: all('italic'), underline: all('underline'), strikethrough: all('strikethrough') }
 }
 
 /** True when the edit carries 2+ runs that don't all share one effective
@@ -209,11 +375,13 @@ export function paragraphHasMixedRuns(edit: ParagraphEdit): boolean {
   return runs.some((r) => runStyleKey(r, edit) !== first)
 }
 
-/** True when the edit carries any explicit per-run character styling. Used
- *  to (a) treat the change as meaningful (it lives in `runs`, not the flat
- *  fields) and (b) force the overlay save path — the in-place rewrite can't
- *  express more than one style per run, and even uniform run styling lands
- *  on overlay exactly like whole-box bold/italic already does. */
+/** The edit is drawn again with a look of its own for some of the words, in lines
+ *  that the save breaks where the box ends. */
+export function isRedrawnInRuns(edit: ParagraphEdit): boolean {
+  return runsNeedOverlay(edit) || (edit.requiresOverlay === true && editCarriesRunStyling(edit))
+}
+
+/** True when the edit carries any explicit per-run character styling. */
 export function editCarriesRunStyling(edit: ParagraphEdit): boolean {
   return (
     !!edit.runs &&
@@ -229,70 +397,73 @@ export function editCarriesRunStyling(edit: ParagraphEdit): boolean {
   )
 }
 
+/** Also true when the lines are in the file and the edit takes them away. */
 export function paragraphStyleHasDecoration(
-  style: Pick<ParagraphEdit, 'underline' | 'strikethrough' | 'runs'>,
+  style: Pick<ParagraphEdit, 'underline' | 'strikethrough' | 'runs' | 'sourceRuns'>,
 ): boolean {
   return Boolean(
     style.underline ||
     style.strikethrough ||
-    style.runs?.some((run) => run.underline || run.strikethrough),
+    [...(style.runs ?? []), ...(style.sourceRuns ?? [])].some((run) => run.underline || run.strikethrough),
   )
 }
 
+/** The box to paint over, so that an old underline goes with its text. The text
+ *  box ends 0.2 of the font size below the baseline, and an underline can sit a
+ *  little lower. Any wider, and it hides the lines above and below. */
 export function expandParagraphBboxForDecorationMask(
   bbox: ParagraphEdit['bbox'],
   fontSize: number,
   pageSize?: { w?: number; h?: number } | null,
 ): ParagraphEdit['bbox'] {
-  const padX = Math.max(4, fontSize * 0.35)
-  const padY = Math.max(7, fontSize * 0.55)
-  const x0 = Math.max(0, bbox.x - padX)
-  const y0 = Math.max(0, bbox.y - padY)
+  // Add Text boxes have nothing under them to cover.
+  if (bbox.width <= 0 || bbox.height <= 0) return bbox
+  const pad = Math.max(1, fontSize * 0.15)
+  const x0 = Math.max(0, bbox.x - pad)
   const maxX = pageSize?.w && pageSize.w > 0 ? pageSize.w : Number.POSITIVE_INFINITY
   const maxY = pageSize?.h && pageSize.h > 0 ? pageSize.h : Number.POSITIVE_INFINITY
-  const x1 = Math.min(maxX, bbox.x + bbox.width + padX)
-  const y1 = Math.min(maxY, bbox.y + bbox.height + padY)
+  const x1 = Math.min(maxX, bbox.x + bbox.width + pad)
+  const y1 = Math.min(maxY, bbox.y + bbox.height + pad)
   return {
     x: x0,
-    y: y0,
+    y: bbox.y,
     width: Math.max(0, x1 - x0),
-    height: Math.max(0, y1 - y0),
+    height: Math.max(0, y1 - bbox.y),
   }
 }
 
+/** Where the text of an edit was before. */
+function sourceBoxOf(edit: ParagraphEdit): ParagraphEdit['bbox'] {
+  return edit.sourceBbox ?? edit.maskBbox ?? edit.bbox
+}
+
+/** Measured from the old text, so doing it twice changes nothing. */
 export function expandParagraphEditMaskForDecorations(
   edit: ParagraphEdit,
   pageSize?: { w?: number; h?: number } | null,
-  sourceBbox?: ParagraphEdit['bbox'],
+  sourceBbox: ParagraphEdit['bbox'] = sourceBoxOf(edit),
 ): ParagraphEdit {
   if (edit.skipSourceMask || !paragraphStyleHasDecoration(edit)) return edit
   return {
     ...edit,
-    maskBbox: expandParagraphBboxForDecorationMask(
-      sourceBbox ?? edit.maskBbox ?? edit.bbox,
-      edit.fontSize,
-      pageSize,
-    ),
+    sourceBbox,
+    maskBbox: expandParagraphBboxForDecorationMask(sourceBbox, edit.fontSize, pageSize),
   }
 }
 
-/** Normalize an edit after its `runs` change: re-derive `newText` from the
- *  runs and, when the runs carry styling, force the overlay save path.
+/** Normalize an edit after its `runs` change: re-derive `newText` from them.
  *  Returns a new edit object (does not mutate the input). No-op when there
  *  are no runs. */
 export function syncRunsToEdit(edit: ParagraphEdit): ParagraphEdit {
   if (!edit.runs || edit.runs.length === 0) return edit
-  const next: ParagraphEdit = { ...edit, newText: concatRuns(edit.runs) }
-  if (editCarriesRunStyling(next)) {
-    next.requiresOverlay = true
-    next.styleChanged = true
-  }
-  return next
+  return { ...edit, newText: concatRuns(edit.runs) }
 }
 
 export interface ApplyParagraphOptions {
   /** Fallback system font for substitution when the original isn't available. */
   fallbackFont?: keyof typeof StandardFonts
+  /** What the boxes are measured in (pdfPageView.ts). */
+  view?: PageView
   /**
    * Optional pdfjs document for the content-stream rewrite + whiteout
    * fallback path. When provided, we ask applyTextEditsToBytes to blank
@@ -433,15 +604,16 @@ export async function applyParagraphEditsToBytes(
   {
     const prebBlankDoc = await PDFDocument.load(workingBytes)
     const prebBlankPage = prebBlankDoc.getPage(pageIndex)
-    const { height: pageH } = prebBlankPage.getSize()
+    const pageH = options.view?.height ?? prebBlankPage.getHeight()
     const layout = getPageContentLayout(prebBlankDoc, pageIndex)
     if (layout) {
       const parsed = parseContentStream(layout.bytes)
+      const inView = options.view && operatorsInView(parsed.operators, options.view)
+      const textRuns = parsed.textRuns.map((run) =>
+        ({ ...run, ...(inView ? pointAt(inView[run.opIndex], run.x, run.y) : {}) }))
       for (const edit of edits) {
         if (edit.skipSourceMask) continue
-        const maskBbox = paragraphStyleHasDecoration(edit)
-          ? expandParagraphBboxForDecorationMask(edit.maskBbox ?? edit.bbox, edit.fontSize)
-          : edit.maskBbox ?? edit.bbox
+        const maskBbox = sourceBoxOf(edit)
         // Convert viewport-top-left bbox → PDF user-space Y range.
         const padY = Math.max(3, edit.fontSize * 0.25)
         const padX = Math.max(2, edit.fontSize * 0.15)
@@ -449,7 +621,7 @@ export async function applyParagraphEditsToBytes(
         const xMax = maskBbox.x + maskBbox.width + padX
         const yMinPdf = pageH - (maskBbox.y + maskBbox.height) - padY
         const yMaxPdf = pageH - maskBbox.y + padY
-        for (const run of parsed.textRuns) {
+        for (const run of textRuns) {
           if (run.x >= xMin && run.x <= xMax && run.y >= yMinPdf && run.y <= yMaxPdf) {
             applyTextReplacement(parsed, run.opIndex, encodeTextToBytes(''), run.tjElementIndex)
           }
@@ -485,34 +657,34 @@ export async function applyParagraphEditsToBytes(
     /* noop — fallback path handles missing fontkit */
   }
   const pdfPage = doc.getPage(pageIndex)
-  const { height: pageHeight } = pdfPage.getSize()
+  const pageHeight = options.view?.height ?? pdfPage.getHeight()
+  // Everything below is drawn in the view the boxes were measured in.
+  if (options.view) {
+    const [a, b, c, d, e, f] = matrixFromView(options.view)
+    pdfPage.pushOperators(pushGraphicsState(), concatTransformationMatrix(a, b, c, d, e, f))
+  }
 
-  const fallbackName = options.fallbackFont ?? 'Helvetica'
-  // Pre-embed all four Standard-font style variants as a GUARANTEED
-  // fallback. Only the variants actually referenced get serialized
-  // (pdf-lib lazy-writes). System-font resolution below may supersede
-  // these per-edit when a matching family is installed.
-  const fontStandardPlain = await doc.embedFont(StandardFonts[fallbackName])
-  const fontStandardBold = await doc.embedFont(
-    fallbackName === 'Helvetica' ? StandardFonts.HelveticaBold
-      : fallbackName === 'TimesRoman' ? StandardFonts.TimesRomanBold
-      : StandardFonts.CourierBold,
-  )
-  const fontStandardItalic = await doc.embedFont(
-    fallbackName === 'Helvetica' ? StandardFonts.HelveticaOblique
-      : fallbackName === 'TimesRoman' ? StandardFonts.TimesRomanItalic
-      : StandardFonts.CourierOblique,
-  )
-  const fontStandardBoldItalic = await doc.embedFont(
-    fallbackName === 'Helvetica' ? StandardFonts.HelveticaBoldOblique
-      : fallbackName === 'TimesRoman' ? StandardFonts.TimesRomanBoldItalic
-      : StandardFonts.CourierBoldOblique,
-  )
-  const pickStandard = (bold: boolean, italic: boolean): PDFFont => {
-    if (bold && italic) return fontStandardBoldItalic
-    if (bold) return fontStandardBold
-    if (italic) return fontStandardItalic
-    return fontStandardPlain
+  // The built-in fonts always work. A font that looks like none of them gets the
+  // one the user chose.
+  const standardFonts = new Map<StandardFonts, PDFFont>()
+  const pickStandard = async (edit: ParagraphEdit, bold: boolean, italic: boolean): Promise<PDFFont> => {
+    const uncovered = winAnsiUncoveredCodepoints(edit.newText)
+    if (uncovered.length > 0) {
+      const wide = options.forceStandardFonts
+        ? null
+        : await resolveSystemFont(WIDE_FONTS[builtInFamilyFor(edit.fontFamily)], bold, italic)
+      if (!wide) throw new UnencodableReplacementError(uncovered, [edit.paragraphId])
+      return embedResolved(wide)
+    }
+    const known = builtInFamilyFor(edit.fontFamily)
+    const family = known === 'Helvetica' && !isStandard14Family(primaryFamily(edit.fontFamily ?? ''))
+      ? options.fallbackFont ?? known
+      : known
+    const style = `${bold ? 'Bold' : ''}${italic ? (family === 'TimesRoman' ? 'Italic' : 'Oblique') : ''}`
+    const name = StandardFonts[`${family}${style}` as keyof typeof StandardFonts]
+    const font = standardFonts.get(name) ?? await doc.embedFont(name)
+    standardFonts.set(name, font)
+    return font
   }
 
   // Per-save cache of embedded system fonts, keyed by resolver id. A
@@ -520,22 +692,40 @@ export async function applyParagraphEditsToBytes(
   // once, and pd-lib's embedFont is ~20 KB of work per call so this
   // matters for multi-hundred-paragraph pages.
   const systemFontCache = new Map<string, PDFFont>()
+  // Each font gets the letters of every edit on the page, so one embedded for
+  // the first edit also has those of the next.
+  const textOnPage = edits.map((e) => e.newText).join('')
 
-  // Pre-pass: union the new text across edits that will resolve to the
-  // same font id, so we can subset that font ONCE against the full set
-  // of codepoints its edits need. Without this, caching a first-edit
-  // subset would drop glyphs needed by later edits using the same font.
-  const textPerFontId = new Map<string, string>()
-  if (!options.forceStandardFonts) {
-    for (const e of edits) {
-      const fam = e.fontFamily
-      if (!fam) continue
+  const embedResolved = async (resolved: ResolvedFont): Promise<PDFFont> => {
+    const cached = systemFontCache.get(resolved.id)
+    if (cached) return cached
+
+    // CRITICAL: pre-subset via Rust (Typst's pure-Rust subsetter) before
+    // handing bytes to pd-lib. pd-lib's own `subset:true` path drops glyphs
+    // from CJK cmaps and mangles GSUB/GPOS for Arabic (ROADMAP M3.5). We then
+    // embed with subset:false so pd-lib treats the already-subsetted bytes as
+    // a complete font. Net: a CJK single-char edit drops from ~11 MB embed to
+    // typically <100 KB.
+    let bytesForEmbed = resolved.bytes
+    if (textOnPage && window.api?.font?.subsetBytes) {
       try {
-        const r = await resolveSystemFont(fam, !!e.bold, !!e.italic)
-        if (!r) continue
-        textPerFontId.set(r.id, (textPerFontId.get(r.id) ?? '') + e.newText)
-      } catch { /* resolve failure handled later in pickFontFor */ }
+        const shrunk = await window.api.font.subsetBytes(resolved.bytes, textOnPage)
+        // Guard against the subsetter returning something nonsensical
+        // (empty or larger than the original).
+        if (shrunk && shrunk.byteLength > 0 && shrunk.byteLength < resolved.bytes.byteLength) {
+          bytesForEmbed = shrunk
+        }
+      } catch {
+        // Subsetter can't handle every TTF/OTF; full embed as fallback.
+        options.collector?.record({
+          area: 'font.subset_failed_full_embed',
+          detail: `font_subset failed for '${resolved.id}' (pd-lib path); embedding the full font`,
+        })
+      }
     }
+    const embedded = await doc.embedFont(bytesForEmbed, { subset: false })
+    systemFontCache.set(resolved.id, embedded)
+    return embedded
   }
 
   const pickFontFor = async (
@@ -552,10 +742,10 @@ export async function applyParagraphEditsToBytes(
     const italic = italicOverride ?? !!edit.italic
     // Crash-safe retry path: never touch system fonts / fontkit.
     // (The CALLER records font.standard14_retry — intent is known.)
-    if (options.forceStandardFonts) return pickStandard(bold, italic)
+    if (options.forceStandardFonts) return pickStandard(edit, bold, italic)
     const family = edit.fontFamily
     // Missing family = the designed default, not a substitution.
-    if (!family) return pickStandard(bold, italic)
+    if (!family) return pickStandard(edit, bold, italic)
     // Session 5 (R5b): the source font is embedded but its family is
     // unrecoverable — the generic stack carries no real information,
     // so resolving it would at best fuzzy-match noise. Substitute
@@ -580,7 +770,7 @@ export async function applyParagraphEditsToBytes(
         ),
         paragraphId: edit.paragraphId,
       })
-      return pickStandard(bold, italic)
+      return pickStandard(edit, bold, italic)
     }
     try {
       const resolved = await resolveSystemFont(family, bold, italic)
@@ -595,43 +785,9 @@ export async function applyParagraphEditsToBytes(
           detail: substitutionDetail(primaryFamily(family), 'standard-14', 'path=pdlib (no system font match)'),
           paragraphId: edit.paragraphId,
         })
-        return pickStandard(bold, italic)
+        return pickStandard(edit, bold, italic)
       }
-      const cached = systemFontCache.get(resolved.id)
-      if (cached) return cached
-
-      // CRITICAL: pre-subset via Rust harfbuzz_rs-equivalent (Typst's
-      // pure-Rust subsetter) before handing bytes to pd-lib. pd-lib's
-      // own `subset:true` path drops glyphs from CJK cmaps and mangles
-      // GSUB/GPOS for Arabic — ROADMAP M3.5 documents the failure
-      // mode. Pre-subsetting produces a small font with only the
-      // glyphs this save actually uses; we then embed with subset:false
-      // so pd-lib treats the already-subsetted bytes as a complete
-      // font. Net: a CJK single-char edit drops from ~11 MB embed to
-      // typically <100 KB.
-      let bytesForEmbed = resolved.bytes
-      const unionText = textPerFontId.get(resolved.id) ?? edit.newText
-      if (unionText && window.api?.font?.subsetBytes) {
-        try {
-          const shrunk = await window.api.font.subsetBytes(resolved.bytes, unionText)
-          // Guard against the subsetter returning something nonsensical
-          // (empty or larger than the original) — fall back to the
-          // full bytes in that case so we never ship a broken font.
-          if (shrunk && shrunk.byteLength > 0 && shrunk.byteLength < resolved.bytes.byteLength) {
-            bytesForEmbed = shrunk
-          }
-        } catch {
-          // Subsetter can't handle every TTF/OTF; full embed as fallback.
-          options.collector?.record({
-            area: 'font.subset_failed_full_embed',
-            detail: `font_subset failed for '${resolved.id}' (pd-lib path); embedding the full font`,
-          })
-        }
-      }
-
-      const embedded = await doc.embedFont(bytesForEmbed, { subset: false })
-      systemFontCache.set(resolved.id, embedded)
-      return embedded
+      return await embedResolved(resolved)
     } catch (err) {
       // Any failure (font file corrupt, fontkit doesn't like it) →
       // Standard fallback. Better to render SOMETHING legible than
@@ -645,13 +801,13 @@ export async function applyParagraphEditsToBytes(
         ),
         paragraphId: edit.paragraphId,
       })
-      return pickStandard(bold, italic)
+      return pickStandard(edit, bold, italic)
     }
   }
 
   for (const edit of edits) {
     const maskBbox = paragraphStyleHasDecoration(edit)
-      ? expandParagraphBboxForDecorationMask(edit.maskBbox ?? edit.bbox, edit.fontSize)
+      ? expandParagraphBboxForDecorationMask(sourceBoxOf(edit), edit.fontSize)
       : edit.maskBbox ?? edit.bbox
     // Convert viewport top-left origin → pdf user-space bottom-left origin.
     const maskPdfY = pageHeight - maskBbox.y - maskBbox.height
@@ -721,34 +877,6 @@ export async function applyParagraphEditsToBytes(
         // Each segment carries its own bold/italic variant, size, color,
         // and decoration. Font FAMILY stays the box family; only the
         // variant + size + color vary per run.
-        // Use the pre-embedded Standard-14 variants (Helvetica/Times/Courier
-        // family per fallbackName) rather than embedding a system font per
-        // run. Embedding system fonts here can trip fontkit's "tables
-        // undefined" bug at doc.save() on real PDFs — and the overlay path
-        // already substitutes the font, so Standard-14 variants are the safe,
-        // crash-free choice. Bold/italic/size/color still vary per run.
-        //
-        // Session 4 (verifier gate-1 P1-2): that hardcode silently
-        // substituted custom families with no record — a run-styled
-        // save on a designed-font doc certified "the per-run gap is
-        // recorded" while shipping an invisible substitution in the
-        // same save. Record it like every other Standard-14 landing.
-        {
-          const fam = edit.fontFamily
-          const primary = fam ? primaryFamily(fam) : ''
-          if (primary && !/helvetica|times|courier|^$/i.test(primary)) {
-            options.collector?.record({
-              area: 'font.substituted',
-              detail: substitutionDetail(
-                primary,
-                'standard-14',
-                'path=pdlib (run-styled overlay draws Standard-14 variants per run)',
-              ),
-              paragraphId: edit.paragraphId,
-            })
-          }
-        }
-        const fontForRun = (b: boolean, i: boolean): PDFFont => pickStandard(b, i)
         interface Seg {
           text: string
           font: PDFFont
@@ -775,7 +903,7 @@ export async function applyParagraphEditsToBytes(
           if (t.newline) { entries.push({ newline: true }); continue }
           const b = t.run.bold ?? !!edit.bold
           const i = t.run.italic ?? !!edit.italic
-          const f = await fontForRun(b, i)
+          const f = await pickFontFor(edit, b, i)
           const sz = Math.max(6, Math.min(t.run.fontSize ?? edit.fontSize, 72))
           entries.push({
             seg: {
@@ -887,6 +1015,7 @@ export async function applyParagraphEditsToBytes(
     }
   }
 
+  if (options.view) pdfPage.pushOperators(popGraphicsState())
   const out = await doc.save()
   return new Uint8Array(out)
 }

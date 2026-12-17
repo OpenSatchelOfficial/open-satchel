@@ -3,6 +3,7 @@ import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import type { PdfFormatState } from './index'
+import { placeOfShownPage, shownPlaceOf } from './shownPage'
 import { listLinks, updateLink, deleteLink, type LinkAnnotation } from '../../services/pdfLinks'
 
 interface Props {
@@ -26,7 +27,8 @@ export default function LinkEditorDialog({ tabId, onClose }: Props) {
     setLoading(true)
     try {
       const list = await listLinks(state.pdfBytes)
-      setLinks(list)
+      // Links on a deleted page go when the file is saved.
+      setLinks(list.filter((l) => shownPlaceOf(state.pages, l.pageIndex) >= 0))
       setEdits(new Map())
     } finally {
       setLoading(false)
@@ -38,6 +40,12 @@ export default function LinkEditorDialog({ tabId, onClose }: Props) {
   if (!state) return null
 
   const key = (l: LinkAnnotation) => `${l.pageIndex}:${l.annotRef}`
+  const pageOf = (l: LinkAnnotation) => shownPlaceOf(state.pages, l.pageIndex) + 1
+  const targetOf = (l: LinkAnnotation): string => {
+    if (l.kind !== 'goto' || l.destPage === undefined || l.destPage < 0) return l.target
+    const shown = shownPlaceOf(state.pages, l.destPage)
+    return shown < 0 ? '(deleted page)' : `Page ${shown + 1}`
+  }
 
   const setEdit = (l: LinkAnnotation, value: string) => {
     setEdits((prev) => {
@@ -49,16 +57,18 @@ export default function LinkEditorDialog({ tabId, onClose }: Props) {
 
   const saveEdit = async (l: LinkAnnotation) => {
     const value = edits.get(key(l))
-    if (value === undefined || value === l.target) return
-    setStatus(`Saving link on page ${l.pageIndex + 1}…`)
+    if (value === undefined || value === targetOf(l)) return
+    setStatus(`Saving link on page ${pageOf(l)}…`)
     try {
       let bytes: Uint8Array
       if (l.kind === 'goto') {
         const pageNum = parseInt(value.replace(/\D/g, ''), 10)
-        if (!pageNum || pageNum < 1 || pageNum > state.pages.length) {
+        const destPage = state.pages[placeOfShownPage(state.pages, (pageNum || 0) - 1)]?.pageIndex
+        if (destPage === undefined) {
           setStatus('Invalid page number.'); return
         }
-        bytes = await updateLink(state.pdfBytes, l.pageIndex, l.annotRef, { destPage: pageNum - 1 })
+        if (destPage < 0) { setStatus('This page is not in the file yet. Save first, then try again.'); return }
+        bytes = await updateLink(state.pdfBytes, l.pageIndex, l.annotRef, { destPage })
       } else {
         bytes = await updateLink(state.pdfBytes, l.pageIndex, l.annotRef, { url: value })
       }
@@ -72,7 +82,7 @@ export default function LinkEditorDialog({ tabId, onClose }: Props) {
   }
 
   const removeLink = async (l: LinkAnnotation) => {
-    setStatus(`Deleting link on page ${l.pageIndex + 1}…`)
+    setStatus(`Deleting link on page ${pageOf(l)}…`)
     try {
       const bytes = await deleteLink(state.pdfBytes, l.pageIndex, l.annotRef)
       useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes }))
@@ -136,7 +146,7 @@ export default function LinkEditorDialog({ tabId, onClose }: Props) {
                   background: 'var(--bg-primary)', color: 'var(--text-primary)',
                   border: '1px solid var(--border)', cursor: 'pointer',
                 }}
-                title="Jump to page">Page {l.pageIndex + 1}</button>
+                title="Jump to page">Page {pageOf(l)}</button>
               <span style={{
                 fontSize: 9, color: 'var(--text-muted)', textTransform: 'uppercase',
                 textAlign: 'center', padding: '2px 4px', borderRadius: 2,
@@ -144,7 +154,7 @@ export default function LinkEditorDialog({ tabId, onClose }: Props) {
               }}>{l.kind}</span>
               <input
                 data-testid={`link-target-${i}`}
-                value={edits.get(key(l)) ?? l.target}
+                value={edits.get(key(l)) ?? targetOf(l)}
                 onChange={(e) => setEdit(l, e.target.value)}
                 onBlur={() => saveEdit(l)}
                 onKeyDown={(e) => { if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur() }}

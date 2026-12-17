@@ -3,6 +3,7 @@ import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import type { PdfFormatState } from './index'
+import { placeOfShownPage, shownPlaceOf } from './shownPage'
 import { listNamedDestinations, writeNamedDestinations, type NamedDestination } from '../../services/pdfLinks'
 
 interface Props {
@@ -48,6 +49,7 @@ export default function NamedDestinationsDialog({ tabId, onClose }: Props) {
     const curPage = useUIStore.getState().currentPage
     const visible = state.pages.filter((p) => !p.deleted)
     const pageIdx = visible[curPage]?.pageIndex ?? 0
+    if (pageIdx < 0) { setStatus('This page is not in the file yet. Save first, then try again.'); return }
     setDests((prev) => [...prev, { name: `dest_${prev.length + 1}`, pageIndex: pageIdx }])
     setDirty(true)
   }
@@ -129,8 +131,13 @@ export default function NamedDestinationsDialog({ tabId, onClose }: Props) {
                 <input
                   data-testid={`dest-page-${i}`}
                   type="number" min={1} max={totalPages}
-                  value={d.pageIndex + 1}
-                  onChange={(e) => update(i, { pageIndex: Math.max(0, Math.min(totalPages - 1, Number(e.target.value) - 1)) })}
+                  value={shownPlaceOf(state.pages, d.pageIndex) + 1 || ''}
+                  onChange={(e) => {
+                    const shown = Math.max(0, Math.min(totalPages - 1, Number(e.target.value) - 1))
+                    const pageIndex = state.pages[placeOfShownPage(state.pages, shown)]?.pageIndex ?? -1
+                    if (pageIndex >= 0) update(i, { pageIndex })
+                    else setStatus('This page is not in the file yet. Save first, then try again.')
+                  }}
                   style={{
                     padding: '4px 6px', fontSize: 11, textAlign: 'center',
                     background: 'var(--bg-primary)', border: '1px solid var(--border)',

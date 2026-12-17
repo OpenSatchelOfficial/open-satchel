@@ -47,13 +47,26 @@ function paddedRect(
   }
 }
 
-function makeRedactionMarkObject(rect: CssRedactionMarkRect, targetId: string): Record<string, unknown> {
+// Exported for the geometry unit driver (.test-mcp/test-redact-qol-fixes.mjs).
+export function makeRedactionMarkObject(
+  rect: CssRedactionMarkRect,
+  targetId: string,
+  drawZoom: number,
+): Record<string, unknown> {
   return {
     rx: 0,
     ry: 0,
     __annotationType: 'redaction_mark',
     __redactionTargetId: targetId,
     __redactionOverlay: true,
+    // §9n: mark coords are CSS px at the zoom they were STAGED at and never
+    // re-scale when the user changes zoom later. Stamp that zoom so the save
+    // mapping divides by it instead of the save-time zoom. Canvas-drawn
+    // marks get this stamp from FabricCanvas (stampRedactionZoom on
+    // object:added); this store-staged JSON path bypasses the canvas, and
+    // hydration deliberately skips stamping - without the stamp here, an
+    // element marked at 150% zoom and saved at 100% burned 1.5x oversize.
+    __redactionZoom: drawZoom,
     type: 'Rect',
     version: FABRIC_VERSION,
     originX: 'left',
@@ -124,9 +137,17 @@ export function stageElementRedactionMark(args: {
   pageWidth?: number
   pageHeight?: number
   padding?: number
+  /** The scale the caller built `rect` at (rendered px / base page pt).
+   *  Callers pass their layer `scale`; falls back to the store zoom,
+   *  which equals it for a normally rendered page. */
+  zoom?: number
 }): void {
   const rect = paddedRect(args.rect, args.padding ?? MARK_STROKE_WIDTH, args.pageWidth, args.pageHeight)
-  const mark = makeRedactionMarkObject(rect, args.targetId)
+  const storeZoom = useUIStore.getState().zoom
+  const drawZoom = args.zoom && args.zoom > 0
+    ? args.zoom
+    : storeZoom > 0 ? storeZoom : 1
+  const mark = makeRedactionMarkObject(rect, args.targetId, drawZoom)
 
   useFormatStore.getState().updateFormatState<PdfFormatState>(args.tabId, (prev) => ({
     ...prev,

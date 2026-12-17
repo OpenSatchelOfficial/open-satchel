@@ -145,10 +145,15 @@ interface ZgaInternals {
   }
   PdfSigner: {
     prototype: {
+      sign: (pdf: unknown, cypopt?: unknown) => Promise<Uint8Array>
+      addDss: (pdf: unknown) => Promise<unknown>
       saveAndSign: (pdfdoc: unknown) => Promise<Uint8Array>
       findChangedObjects: (pdfdoc: unknown, ignoreInfo?: boolean) => Promise<void>
       oriU8pdf: Uint8Array | null
       apobjs: unknown[] | null
+      appendIncrement: (pdfdoc: unknown) => Uint8Array
+      objEntryToBytes: (entry: [PDFLib.PDFRef, PDFLib.PDFObject], into: number[]) => number
+      findPrev: (pdf: Uint8Array) => number
     }
   }
   /** zga's HTTP function. Used by TsaFetcher to POST RFC 3161 requests
@@ -258,6 +263,84 @@ function applyBugfixPatches(Zga: ZgaAPI & ZgaInternals): void {
     pdfstr += '\n' // zga's NEWLINE constant
     return await self.signPdf(pdfstr)
   }
+
+  // Patch 3: give new objects numbers that are free in the file. Many files
+  // pack their objects into containers (/ObjStm). pdf-lib unpacks those and
+  // forgets the containers' own numbers, so it hands them out again. The
+  // signature then replaces a container, everything in it is gone, and no
+  // reader can open the signed file. Every file the app has baked a shape, a
+  // rotation or a delete into is packed this way. Both steps that append to
+  // the file load it themselves, so they get a document with the numbers put
+  // right instead.
+  const originalSign = SignerProto.sign
+  SignerProto.sign = async function (pdf: unknown, cypopt?: unknown): Promise<Uint8Array> {
+    if (!(pdf instanceof Uint8Array)) return originalSign.call(this, pdf, cypopt)
+    this.oriU8pdf = pdf
+    return originalSign.call(this, await loadWithFreeNumbers(pdf), cypopt)
+  }
+  const originalAddDss = SignerProto.addDss
+  SignerProto.addDss = async function (pdf: unknown): Promise<unknown> {
+    if (!(pdf instanceof Uint8Array)) return originalAddDss.call(this, pdf)
+    this.oriU8pdf = pdf
+    return originalAddDss.call(this, await loadWithFreeNumbers(pdf, { ignoreEncryption: true }))
+  }
+
+  // Patch 4: add the new index in the same form the file already uses. Files
+  // with containers keep their index in a stream. zga always appends a plain
+  // table, and Acrobat is known to refuse a file that goes from a stream back
+  // to a table.
+  const originalAppend = SignerProto.appendIncrement
+  SignerProto.appendIncrement = function (pdfdoc: unknown): Uint8Array {
+    const file = this.oriU8pdf
+    if (!file || !this.apobjs) return originalAppend.call(this, pdfdoc)
+    const previous = this.findPrev(file)
+    if (/^\s*xref/.test(String.fromCharCode(...file.subarray(previous, previous + 16)))) {
+      return originalAppend.call(this, pdfdoc)
+    }
+    const { context } = pdfdoc as PDFLib.PDFDocument
+    const added: number[] = [10]
+    const { Root, Encrypt, Info, ID } = context.trailerInfo
+    const index = PDFLib.PDFCrossRefStream.create(context.obj({ Root, Encrypt, Info, ID }))
+    const entries = [...this.apobjs] as [PDFLib.PDFRef, PDFLib.PDFObject][]
+    entries.sort((a, b) => a[0].objectNumber - b[0].objectNumber)
+    for (const entry of entries) {
+      index.addUncompressedEntry(entry[0], file.length + added.length)
+      this.objEntryToBytes(entry, added)
+    }
+    const own = PDFLib.PDFRef.of(context.largestObjectNumber + 1)
+    const start = file.length + added.length
+    index.addUncompressedEntry(own, start)
+    index.dict.set(PDFLib.PDFName.of('Size'), PDFLib.PDFNumber.of(own.objectNumber + 1))
+    index.dict.set(PDFLib.PDFName.of('Prev'), PDFLib.PDFNumber.of(previous))
+    this.objEntryToBytes([own, index], added)
+    added.push(...new TextEncoder().encode(`startxref\n${start}\n%%EOF`))
+    const signed = new Uint8Array(file.length + added.length)
+    signed.set(file)
+    signed.set(added, file.length)
+    return signed
+  }
+}
+
+async function loadWithFreeNumbers(
+  bytes: Uint8Array,
+  options?: PDFLib.LoadOptions,
+): Promise<PDFLib.PDFDocument> {
+  const doc = await PDFLib.PDFDocument.load(bytes, options)
+  doc.context.largestObjectNumber = Math.max(doc.context.largestObjectNumber, highestObjectNumber(bytes))
+  return doc
+}
+
+/** The highest number in an `N G obj` header. Containers always have such a
+ *  header of their own. Numbers past the format's limit are not headers but
+ *  chance matches in packed data. */
+export function highestObjectNumber(bytes: Uint8Array): number {
+  let highest = 0
+  const text = new TextDecoder('latin1').decode(bytes)
+  for (const [, digits] of text.matchAll(/(?<!\d)(\d{1,7})\s+\d{1,5}\s+obj\b/g)) {
+    const number = Number(digits)
+    if (number > highest && number <= 8388607) highest = number
+  }
+  return highest
 }
 
 /** Async accessor — returns the Zga namespace once the UMD bundle has

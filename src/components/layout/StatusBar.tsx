@@ -34,7 +34,7 @@ export default function StatusBar() {
   const pageCount = useFormatStore((s) => {
     if (!active || active.format !== 'pdf') return 0
     const fmt = s.data[active.id] as PdfFormatState | undefined
-    return fmt?.pageCount ?? 0
+    return fmt?.pages.filter((p) => !p.deleted).length ?? 0
   })
   const pendingRedactionCount = useFormatStore((s) => {
     if (!active || active.format !== 'pdf') return 0

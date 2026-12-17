@@ -5,7 +5,8 @@
 import { PDFDocument } from 'pdf-lib'
 import * as XLSX from 'xlsx'
 import PptxGenJS from 'pptxgenjs'
-import { extractText, pdfToImages, imagesToPdf } from './pdfOps'
+import { copyPagesOnly, dropDeadLinks, forgetPages, keepFormFields, standAlone } from './copyPages'
+import { extractText, pdfToImages, imagesToPdf, pruneUnreachablePdfObjects } from './pdfOps'
 
 // ---------- PDF → plain text (.txt) ----------
 
@@ -212,8 +213,11 @@ export async function insertPagesFromPdf(
   } else {
     for (let i = 0; i < srcPageCount; i++) indices.push(i)
   }
-  const copied = await dest.copyPages(src, indices)
-  copied.forEach((p, i) => dest.insertPage(atIndex + i, p))
+  const copied = await copyPagesOnly(dest, src, indices)
+  copied.forEach((p, i) => standAlone(dest.insertPage(atIndex + i, p)))
+  keepFormFields(dest, src, copied)
+  dropDeadLinks(dest, copied)
+  pruneUnreachablePdfObjects(dest)
   return await dest.save()
 }
 
@@ -230,10 +234,15 @@ export async function replacePagesFromPdf(
   const src = await PDFDocument.load(sourceBytes)
   const targetCount = targetEnd - targetStart + 1
   const sourceIndices = Array.from({ length: targetCount }, (_, i) => sourceStart - 1 + i)
-  const copied = await dest.copyPages(src, sourceIndices)
+  const copied = await copyPagesOnly(dest, src, sourceIndices)
+  const replaced = dest.getPages().slice(targetStart - 1, targetEnd)
   // Remove the target range first, bottom-up so indices stay valid
   for (let i = targetEnd - 1; i >= targetStart - 1; i--) dest.removePage(i)
-  copied.forEach((p, i) => dest.insertPage(targetStart - 1 + i, p))
+  copied.forEach((p, i) => standAlone(dest.insertPage(targetStart - 1 + i, p)))
+  forgetPages(dest, replaced)
+  keepFormFields(dest, src, copied)
+  dropDeadLinks(dest)
+  pruneUnreachablePdfObjects(dest)
   return await dest.save()
 }
 
@@ -337,6 +346,9 @@ export interface PageNumberOpts {
   skipFirst?: boolean
   /** If present, only number these page indices (0-based). */
   pageIndices?: number[]
+  /** The pages to count, in reading order, when that is not the order in the
+   *  file. Places in this list are what pageIndices then means. */
+  pageOrder?: number[]
 }
 
 function formatPageNum(n: number, style: PageNumberStyle): string {
@@ -377,7 +389,8 @@ export async function addPageNumbers(bytes: Uint8Array, opts: PageNumberOpts = {
 
   const doc = await PDFDocument.load(bytes)
   const font = await doc.embedFont(StandardFonts.Helvetica)
-  const pages = doc.getPages()
+  const inFile = doc.getPages()
+  const pages = opts.pageOrder?.map((index) => inFile[index]) ?? inFile
   const indexList = pageIndices ? [...new Set(pageIndices)].sort((a, b) => a - b) : null
   const indexSet = indexList ? new Set(indexList) : null
 

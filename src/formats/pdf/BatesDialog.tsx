@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
 import type { PdfFormatState } from './index'
+import { filePagesShown } from './shownPage'
 import { applyBatesNumbering } from '../../services/pdfOps'
 
 interface Props {
@@ -41,6 +42,7 @@ export default function BatesDialog({ tabId, onClose }: Props) {
       const bytes = await applyBatesNumbering(state.pdfBytes, {
         prefix, suffix, start, digits, position, fontSize,
         color: hexToRgb(color), skipOdd, skipEven,
+        pageOrder: filePagesShown(state.pages),
       })
       useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes }))
       useTabStore.getState().setTabDirty(tabId, true)

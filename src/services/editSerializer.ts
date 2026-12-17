@@ -1,11 +1,13 @@
 import {
   PDFDocument, rgb, StandardFonts, PDFPage, PDFFont, degrees, PDFName, PDFArray, PDFString,
-  PDFDict, PDFRef,
+  PDFDict, PDFRef, PDFPageLeaf,
   PDFTextField, PDFCheckBox, PDFRadioGroup, PDFDropdown,
   beginMarkedContent, endMarkedContent,
 } from 'pdf-lib'
 import fontkit from '@pdf-lib/fontkit'
+import { copyPagesOnly, dropDeadLinks, forgetPages, pruneUnreachablePdfObjects } from './copyPages'
 import { createCoordinateMapper } from './coordinateMapper'
+import { pdfText, pdfUrl } from './pdfStrings'
 import {
   parseContentStream, getPageContentBytes, writePageContentBytes,
   serializeContentStream, applyTextReplacement, encodeTextToBytes,
@@ -142,41 +144,6 @@ export interface SerializeOptions {
   collector?: SaveDegradationCollector
 }
 
-function pruneUnreachablePdfObjects(pdfDoc: PDFDocument): void {
-  const ctx = pdfDoc.context as any
-  const reachable = new Set<string>()
-
-  const visit = (obj: unknown): void => {
-    if (!obj) return
-    if (obj instanceof PDFRef) {
-      const key = obj.toString()
-      if (reachable.has(key)) return
-      reachable.add(key)
-      try { visit(ctx.lookup(obj)) } catch { /* dangling refs are ignored */ }
-      return
-    }
-    if (obj instanceof PDFDict) {
-      for (const [, value] of obj.entries()) visit(value)
-      return
-    }
-    if (obj instanceof PDFArray) {
-      for (let i = 0; i < obj.size(); i++) visit(obj.get(i))
-      return
-    }
-    const dict = (obj as { dict?: unknown }).dict
-    if (dict instanceof PDFDict) visit(dict)
-  }
-
-  visit(ctx.trailerInfo.Root)
-  visit(ctx.trailerInfo.Info)
-  visit(ctx.trailerInfo.Encrypt)
-  visit(ctx.trailerInfo.ID)
-
-  for (const [ref] of ctx.enumerateIndirectObjects() as [PDFRef, unknown][]) {
-    if (!reachable.has(ref.toString())) ctx.delete(ref)
-  }
-}
-
 // ── Main Serialization ───────────────────────────────────────────
 
 export async function serializeEditsToPdf(
@@ -212,12 +179,7 @@ export async function serializeEditsToPdf(
   //   • Same pageIndex appearing twice → a duplicate
   //
   // Strategy: only rebuild the page tree when the order actually
-  // diverges from the original. The rebuild path uses copyPages +
-  // removePage + addPage which produces page wrappers whose
-  // mutation methods (setMediaBox, setSize, setRotation) don't
-  // always propagate into the saved bytes — pdfPage.setMediaBox on
-  // a freshly-added clone leaves the original media_box in place
-  // when pdfDoc.save() walks the page tree.
+  // diverges from the original.
   //
   // Detection: any deleted page, any negative pageIndex (blank
   // insert), any positive pageIndex appearing more than once
@@ -230,8 +192,8 @@ export async function serializeEditsToPdf(
   // Three categories of structural change, each with a different
   // strategy. Detection runs before any mutation:
   //
-  //   1. Inserts/duplicates only (any pageIndex<0, or same pageIndex
-  //      appearing twice) → rebuild the page tree from copies.
+  //   1. Inserts, duplicates or moves (any pageIndex<0, the same pageIndex
+  //      appearing twice, or another order) → rebuild the page tree.
   //   2. Deletions only (some entries deleted, no inserts/duplicates)
   //      → call removePage for each deleted entry, in reverse order.
   //      Cheaper + safer than rebuild; preserves the original PDFDict
@@ -247,40 +209,46 @@ export async function serializeEditsToPdf(
       seenIndices.add(p.pageIndex)
     }
   }
+  // A page that was duplicated and then deleted once is still there once.
   const deletedIndices: number[] = []
   for (const p of pages) {
-    if (p.deleted && p.pageIndex >= 0) deletedIndices.push(p.pageIndex)
+    if (p.deleted && p.pageIndex >= 0 && !seenIndices.has(p.pageIndex)) deletedIndices.push(p.pageIndex)
   }
+  // Dragging pages moves them in the array but keeps their original
+  // pageIndex, so a shuffle is an index lower than the one before it.
+  // Without the rebuild the old order would be saved, and the rotation loop
+  // below would turn the wrong page.
+  const keptIndices = activePages.map((p: any) => p.pageIndex as number).filter((i: number) => i >= 0)
+  const orderChanged = keptIndices.some((index: number, i: number) => i > 0 && index < keptIndices[i - 1])
 
-  if (hasInsert || hasDuplicate) {
-    // Full rebuild path — match the activePages order exactly.
-    const sourceIndices: number[] = []
-    const blankSlotsByActiveIdx = new Set<number>()
-    for (let ai = 0; ai < activePages.length; ai++) {
-      const p = activePages[ai]
-      if (p.pageIndex < 0) {
-        blankSlotsByActiveIdx.add(ai)
-      } else if (p.pageIndex < originalPageCount) {
-        sourceIndices.push(p.pageIndex)
+  const originals = pdfDoc.getPages().slice()
+  if (hasInsert || hasDuplicate || orderChanged) {
+    // Full rebuild path: put the pages in the order of activePages. They stay
+    // the same pages, so that bookmarks, links and form fields still find them.
+    // Only the second and later ones of a duplicated page are copies.
+    const used = new Set<number>()
+    const sequence: (PDFPage | null)[] = []
+    for (const p of activePages) {
+      if (p.pageIndex < 0) sequence.push(null)
+      else if (p.pageIndex >= originalPageCount) continue
+      else if (used.has(p.pageIndex)) sequence.push(...await copyPagesOnly(pdfDoc, pdfDoc, [p.pageIndex]))
+      else {
+        used.add(p.pageIndex)
+        sequence.push(originals[p.pageIndex])
       }
     }
-    const copies: any[] = sourceIndices.length > 0
-      ? await pdfDoc.copyPages(pdfDoc, sourceIndices)
-      : []
-
+    for (const page of originals) {
+      // A page can get its size and fonts from the group it is in.
+      for (const entry of PDFPageLeaf.InheritableEntries) {
+        const key = PDFName.of(entry)
+        const value = page.node.getInheritableAttribute(key)
+        if (!page.node.get(key) && value) page.node.set(key, value)
+      }
+    }
     for (let i = originalPageCount - 1; i >= 0; i--) {
       pdfDoc.removePage(i)
     }
-
-    let copyCursor = 0
-    for (let ai = 0; ai < activePages.length; ai++) {
-      if (blankSlotsByActiveIdx.has(ai)) {
-        pdfDoc.addPage([595, 842])
-        continue
-      }
-      const next = copies[copyCursor++]
-      if (next) pdfDoc.addPage(next)
-    }
+    for (const page of sequence) pdfDoc.addPage(page ?? [595, 842])
   } else if (deletedIndices.length > 0) {
     // Delete-only path. Reverse order keeps source indices valid.
     deletedIndices.sort((a, b) => b - a)
@@ -289,10 +257,19 @@ export async function serializeEditsToPdf(
         pdfDoc.removePage(idx)
       }
     }
+    // pdf-lib keeps its old list of pages after removePage, so getPage(i)
+    // would give a page from before the delete, and the sizes, rotations and
+    // drawings below would go to the wrong page. Adding a page renews the
+    // list by itself, as the rebuild above does.
+    ;(pdfDoc as unknown as { pageCache: { invalidate: () => void } }).pageCache.invalidate()
   }
   // else: no structural change — leave the page tree alone.
 
-  if (hasInsert || hasDuplicate || deletedIndices.length > 0) {
+  const pagesLeft = new Set(pdfDoc.getPages())
+  const pagesGone = originals.filter((page) => !pagesLeft.has(page))
+  if (pagesGone.length > 0) {
+    forgetPages(pdfDoc, pagesGone)
+    dropDeadLinks(pdfDoc)
     pruneUnreachablePdfObjects(pdfDoc)
   }
 
@@ -624,17 +601,18 @@ export async function serializeEditsToPdf(
     // blank until clicked, at which point Acrobat regens with its own
     // giant default. Short fields tolerate it because pd-lib's
     // auto-fit happens to lay out non-degenerate. Force a real
-    // fontSize on every text field, ASCII or Unicode, so the saved
+    // fontSize on those fields, ASCII or Unicode, so the saved
     // appearance is something Acrobat will paint without re-tap [B19].
+    // Only on fields that were filled in and have no size of their own:
+    // this redraws the field, so any other one would change its looks.
+    const filledIn = new Set(activePages.flatMap((page) => Object.keys(page.formValues ?? {})))
     for (const f of form.getFields()) {
-      if (f instanceof PDFTextField) {
-        // pd-lib's TextField doesn't expose `getFontSize()` in its
-        // d.ts, so set unconditionally — `setFontSize(10)` is
-        // idempotent and overrides only when the field's existing
-        // /DA didn't carry an explicit size hint. Wrap defensively
-        // because some hand-crafted PDFs have malformed /DA strings
-        // that pd-lib can't parse on read.
+      if (f instanceof PDFTextField && filledIn.has(f.getName())) {
+        // Wrap defensively because some hand-crafted PDFs have
+        // malformed /DA strings that pd-lib can't parse on read.
         try {
+          const size = /.*\s([\d.]+)\s+Tf/s.exec(f.acroField.getDefaultAppearance() ?? '')?.[1]
+          if (Number(size)) continue
           f.setFontSize(10)
         } catch {
           /* keep default */
@@ -749,7 +727,7 @@ function addLinkAnnotation(
     A: {
       Type: 'Action',
       S: 'URI',
-      URI: PDFString.of(url),
+      URI: pdfUrl(url),
     },
   })
   const annotRef = ctx.register(annotDict)
@@ -793,9 +771,9 @@ function addStickyTextAnnotation(
     Type: 'Annot',
     Subtype: 'Text',
     Rect: rect,
-    Contents: PDFString.of(contents || ''),
-    T: PDFString.of(author || 'You'),
-    ...(id ? { NM: PDFString.of(id) } : {}),
+    Contents: pdfText(contents || ''),
+    T: pdfText(author || 'You'),
+    ...(id ? { NM: pdfText(id) } : {}),
     Name: 'Comment',
     Open: false,
     C: [c.r, c.g, c.b],
@@ -824,9 +802,9 @@ function addStickyReplyAnnotation(
     Type: 'Annot',
     Subtype: 'Text',
     Rect: rect,
-    Contents: PDFString.of(reply.body || ''),
-    T: PDFString.of(reply.author || 'You'),
-    ...(reply.id ? { NM: PDFString.of(reply.id) } : {}),
+    Contents: pdfText(reply.body || ''),
+    T: pdfText(reply.author || 'You'),
+    ...(reply.id ? { NM: pdfText(reply.id) } : {}),
     Name: 'Comment',
     Open: false,
     C: [c.r, c.g, c.b],
@@ -885,7 +863,7 @@ function pdfNumberValue(value: unknown): number | null {
 }
 
 function annotRect(annot: PDFDict): [number, number, number, number] | null {
-  const arr = annot.lookup(PDFName.of('Rect'), PDFArray)
+  const arr = annot.lookupMaybe(PDFName.of('Rect'), PDFArray)
   if (!arr || arr.size() < 4) return null
   const nums = [0, 1, 2, 3].map((idx) => pdfNumberValue(arr.lookup(idx)))
   if (nums.some((n) => n == null)) return null
@@ -916,12 +894,12 @@ function pdfObjectKey(value: unknown): string {
 
 function removeStickyTextAnnotations(page: PDFPage, snapshots: any[] = []): void {
   if (!snapshots.length) return
-  const annots = page.node.lookup(PDFName.of('Annots'), PDFArray)
+  const annots = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray)
   if (!annots) return
 
   const parentRefsToRemove = new Set<string>()
   for (let i = 0; i < annots.size(); i++) {
-    const annot = annots.lookup(i, PDFDict)
+    const annot = annots.lookupMaybe(i, PDFDict)
     if (!annot) continue
     if (annot.get(PDFName.of('Subtype'))?.toString() !== '/Text') continue
     if (snapshots.some((snapshot) => stickySnapshotMatches(annot, snapshot))) {
@@ -931,7 +909,7 @@ function removeStickyTextAnnotations(page: PDFPage, snapshots: any[] = []): void
   }
 
   for (let i = annots.size() - 1; i >= 0; i--) {
-    const annot = annots.lookup(i, PDFDict)
+    const annot = annots.lookupMaybe(i, PDFDict)
     if (!annot) continue
     if (annot.get(PDFName.of('Subtype'))?.toString() !== '/Text') continue
     const ownRef = pdfObjectKey(annots.get(i))

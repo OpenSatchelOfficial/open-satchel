@@ -61,6 +61,23 @@ export function getPdfDoc(pdfBytes: Uint8Array): Promise<PDFDocumentProxy> {
   return promise
 }
 
+let blankDoc: Promise<PDFDocumentProxy> | null = null
+
+/** Stands in for the file where a new blank page is shown: whichever page is
+ *  asked for, it gives an empty one, the size it gets when the file is saved. */
+export function getBlankPageDoc(): Promise<PDFDocumentProxy> {
+  blankDoc ??= (async () => {
+    const { PDFDocument } = await import('pdf-lib')
+    const made = await PDFDocument.create()
+    made.addPage([595, 842])
+    const doc = await pdfjsLib.getDocument({ data: await made.save() }).promise
+    const first = doc.getPage.bind(doc, 1)
+    doc.getPage = () => first()
+    return doc
+  })()
+  return blankDoc
+}
+
 /// Release the cached document for these bytes. Call on tab
 /// close. Skips work if the bytes weren't cached (common for
 /// browser-mode tests).

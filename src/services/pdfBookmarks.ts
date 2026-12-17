@@ -4,26 +4,7 @@
 // later if users want it).
 
 import { PDFDocument, PDFDict, PDFName, PDFArray, PDFString, PDFHexString, PDFNumber, PDFRef } from 'pdf-lib'
-
-/** True iff every code unit is ASCII (≤ U+007F). PDFDocEncoding handles
- *  ASCII byte-identically; anything outside needs the UTF-16 BE / BOM
- *  hex-string path to round-trip cleanly. Em-dash (U+2014), curly
- *  quotes, accented Latin, currency, and CJK all fail this check. */
-function isAsciiOnly(s: string): boolean {
-  for (let i = 0; i < s.length; i++) {
-    if (s.charCodeAt(i) > 0x7f) return false
-  }
-  return true
-}
-
-/** Emit a PDFString-or-PDFHexString that round-trips `s` losslessly.
- *  Plain `PDFString.of(s)` uses PDFDocEncoding (single-byte), which
- *  truncates U+2014 (em-dash) to 0x14 — corrupting any non-ASCII
- *  title on save. PDFHexString.fromText encodes as UTF-16 BE with the
- *  BOM that PDF readers expect. */
-function pdfTextString(s: string): PDFString | PDFHexString {
-  return isAsciiOnly(s) ? PDFString.of(s) : PDFHexString.fromText(s)
-}
+import { pdfText } from './pdfStrings'
 
 export interface Bookmark {
   title: string
@@ -35,8 +16,7 @@ function readOutlineNode(node: PDFDict | undefined, doc: PDFDocument): Bookmark 
   if (!node) return null
   const titleObj = node.get(PDFName.of('Title'))
   let title = ''
-  if (titleObj instanceof PDFHexString) title = titleObj.decodeText()
-  else if (titleObj instanceof PDFString) title = titleObj.asString()
+  if (titleObj instanceof PDFHexString || titleObj instanceof PDFString) title = titleObj.decodeText()
   // Dest can be direct or via /A (GoTo action)
   let page = 0
   const dest = node.get(PDFName.of('Dest'))
@@ -103,7 +83,7 @@ export async function writeFlatBookmarks(bytes: Uint8Array, bookmarks: Bookmark[
   bookmarks.forEach((bm) => {
     const pageIdx = Math.max(0, Math.min(pages.length - 1, bm.page))
     const dict = PDFDict.withContext(ctx)
-    dict.set(PDFName.of('Title'), pdfTextString(bm.title))
+    dict.set(PDFName.of('Title'), pdfText(bm.title))
     const destArr = PDFArray.withContext(ctx)
     destArr.push(pages[pageIdx].ref)
     destArr.push(PDFName.of('XYZ'))

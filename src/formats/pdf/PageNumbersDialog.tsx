@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
 import type { PdfFormatState } from './index'
+import { filePagesShown } from './shownPage'
 import { addPageNumbers } from '../../services/pdfConvert'
 
 interface Props {
@@ -65,6 +66,7 @@ export default function PageNumbersDialog({ tabId, onClose }: Props) {
         alignment: horizPos,
         fontSize, color: hexToRgb(color),
         pageIndices,
+        pageOrder: filePagesShown(state.pages),
       })
       useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes }))
       useTabStore.getState().setTabDirty(tabId, true)

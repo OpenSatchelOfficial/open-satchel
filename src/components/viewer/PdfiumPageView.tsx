@@ -30,6 +30,8 @@ interface Props {
   filePath?: string
   /** Called when render fails so the parent can fall back to pdfjs. */
   onError?: (err: unknown) => void
+  /** Called when the picture is on screen. */
+  onShown?: () => void
 }
 
 export default function PdfiumPageView({
@@ -40,6 +42,7 @@ export default function PdfiumPageView({
   displayHeight,
   filePath,
   onError,
+  onShown,
 }: Props) {
   const [url, setUrl] = useState<string | null>(null)
 
@@ -81,6 +84,8 @@ export default function PdfiumPageView({
       data-testid="pdfium-page-view"
       data-page-index={pageIndex}
       draggable={false}
+      data-page-picture
+      onLoad={onShown}
       style={{
         width: displayWidth,
         height: displayHeight,

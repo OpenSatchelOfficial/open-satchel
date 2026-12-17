@@ -82,10 +82,46 @@ interface HistoryState {
   undoStack: HistoryEntry[]
   redoStack: HistoryEntry[]
   pushUndo: (entry: HistoryEntry) => void
-  undo: () => HistoryEntry | null
-  redo: () => HistoryEntry | null
+  /** Undo the ACTIVE tab's most recent entry. The stack is global, but
+   *  applying an entry mutates entry.tabId's document, so popping the
+   *  raw global top would revert (and autosave) a BACKGROUND tab's edit
+   *  when the user hits Ctrl+Z in a different tab. Scanning for the
+   *  active tab's most recent entry keeps undo per-document. `activeTabId`
+   *  omitted falls back to the global top (back-compat for callers/tests
+   *  that don't track tabs). */
+  undo: (activeTabId?: string) => HistoryEntry | null
+  redo: (activeTabId?: string) => HistoryEntry | null
+  /** Whether the active tab (or any tab, if omitted) has an undoable /
+   *  redoable entry, so the toolbar buttons reflect what Ctrl+Z will
+   *  actually do for the current document. */
+  canUndo: (activeTabId?: string) => boolean
+  canRedo: (activeTabId?: string) => boolean
   clear: () => void
   dropTab: (tabId: string) => void
+}
+
+/** Index of the most recent entry in `stack` that belongs to
+ *  `activeTabId`. Entries without a tabId (legacy fabric, never pushed
+ *  by the live code) match any tab so they can never be stranded.
+ *  Returns the global top when `activeTabId` is undefined, and -1 when
+ *  the active tab has no entry. */
+function topIndexForTab(stack: HistoryEntry[], activeTabId?: string): number {
+  if (!activeTabId) return stack.length - 1
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const t = (stack[i] as { tabId?: string }).tabId
+    if (t === undefined || t === activeTabId) return i
+  }
+  return -1
+}
+
+/** A new edit ends the redo history of its own document only. */
+function redoStackAfterEdit(stack: HistoryEntry[], entry: HistoryEntry): HistoryEntry[] {
+  const tabId = (entry as { tabId?: string }).tabId
+  if (!tabId) return []
+  return stack.filter((e) => {
+    const t = (e as { tabId?: string }).tabId
+    return t !== undefined && t !== tabId
+  })
 }
 
 const MAX_HISTORY = 100
@@ -114,6 +150,18 @@ function cloneValue<T>(value: T): T {
       // stale degradation report / post-save toast (Session-1 channel;
       // applyPdfSnapshot preserves the CURRENT values instead).
       if (k === '_lastSaveReport' || k === '_postSaveNotices' || k === '_postSaveWarning') continue
+      // Says how memory relates to the file right now, not what the document is.
+      if (k === '_diskIsNewer') continue
+      // Encryption is document-SECURITY metadata, not undoable content.
+      // Opening an encrypted PDF sets `encryption` via updateFormatState,
+      // which pdfStateChanged would otherwise capture as an undo entry
+      // ([no-encryption -> encryption]); a single Ctrl+Z would then strip
+      // the encryption and the next save/autosave would write the
+      // DECRYPTED file over the encrypted original. Excluding these from
+      // the snapshot means (a) setting encryption is never an undoable
+      // step and (b) undo/redo never changes it - applyPdfSnapshot
+      // carries the CURRENT values forward, so undo is encryption-neutral.
+      if (k === 'encryption' || k === '_openedEncryptedSource') continue
       // NOTE (reverted 2026-06-14): a prior change SHARED the live pdfBytes
       // reference into snapshots to save memory. That was UNSAFE — pdfBytes is
       // not in-place-mutated, but pdfjs's worker transfer DETACHES the
@@ -247,36 +295,41 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
             ...state.undoStack.slice(0, -1),
             mergeCoalescedEntry(prev, next),
           ]),
-          redoStack: [],
+          redoStack: redoStackAfterEdit(state.redoStack, next),
         }
       }
       return {
         undoStack: trimUndoStack([...state.undoStack, next]),
-        redoStack: [] // Clear redo on new action
+        redoStack: redoStackAfterEdit(state.redoStack, next),
       }
     }),
 
-  undo: () => {
+  undo: (activeTabId) => {
     const state = get()
-    if (state.undoStack.length === 0) return null
-    const entry = state.undoStack[state.undoStack.length - 1]
+    const idx = topIndexForTab(state.undoStack, activeTabId)
+    if (idx < 0) return null
+    const entry = state.undoStack[idx]
     set({
-      undoStack: state.undoStack.slice(0, -1),
-      redoStack: [...state.redoStack, entry]
+      undoStack: [...state.undoStack.slice(0, idx), ...state.undoStack.slice(idx + 1)],
+      redoStack: [...state.redoStack, entry],
     })
     return entry
   },
 
-  redo: () => {
+  redo: (activeTabId) => {
     const state = get()
-    if (state.redoStack.length === 0) return null
-    const entry = state.redoStack[state.redoStack.length - 1]
+    const idx = topIndexForTab(state.redoStack, activeTabId)
+    if (idx < 0) return null
+    const entry = state.redoStack[idx]
     set({
-      redoStack: state.redoStack.slice(0, -1),
-      undoStack: [...state.undoStack, entry]
+      redoStack: [...state.redoStack.slice(0, idx), ...state.redoStack.slice(idx + 1)],
+      undoStack: [...state.undoStack, entry],
     })
     return entry
   },
+
+  canUndo: (activeTabId) => topIndexForTab(get().undoStack, activeTabId) >= 0,
+  canRedo: (activeTabId) => topIndexForTab(get().redoStack, activeTabId) >= 0,
 
   clear: () => set({ undoStack: [], redoStack: [] }),
 

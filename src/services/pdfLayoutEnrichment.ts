@@ -42,9 +42,8 @@
 
 import type { ParagraphBox } from './pdfParagraphs'
 import type { ParagraphEdit, TextAlign } from './pdfParagraphEdits'
-import { editCarriesRunStyling } from './pdfParagraphEdits'
-import { primaryFamily } from './pdfFontResolution'
-import { isStandard14Family, winAnsiUncoveredCodepoints } from './pdfEngineBake'
+import { runsNeedOverlay } from './pdfParagraphEdits'
+import { isStandard14Family, primaryFamily, winAnsiUncoveredCodepoints } from './pdfFontResolution'
 import { isOcrParagraphId } from './pdfOcrToParagraphs'
 import type { RecordInput } from './saveDegradations'
 
@@ -111,7 +110,7 @@ export function decideAlignmentHandling(edit: ParagraphEdit): AlignmentAction {
   // Deletes mask without drawing — nothing to anchor.
   if (newText.trim() === '') return { kind: 'none' }
 
-  const overlayBound = edit.requiresOverlay === true || editCarriesRunStyling(edit)
+  const overlayBound = edit.requiresOverlay === true || runsNeedOverlay(edit)
   const textChanged = newText !== edit.originalText
   if (!textChanged) {
     // Style-only edits redraw the whole paragraph: carry the detected

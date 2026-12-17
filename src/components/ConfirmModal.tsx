@@ -1,15 +1,17 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { useUIStore } from '../stores/uiStore'
 
 /** Blocking in-app confirmation modal. Replaces window.confirm, which the
  *  packaged WebView2 build silently suppresses — so destructive-action
  *  warnings (e.g. the redaction "no undo" prompt) would otherwise never reach
  *  the user. Driven by uiStore.confirmDialog (set by requestConfirm); the
- *  buttons resolve the awaiting promise via resolveConfirm(true|false).
+ *  buttons resolve the awaiting promise via resolveConfirm. A question can have
+ *  a third button (requestChoice), shown between cancel and confirm.
  *  Mounted once at the App root. */
 export default function ConfirmModal() {
   const dialog = useUIStore((s) => s.confirmDialog)
   const resolveConfirm = useUIStore((s) => s.resolveConfirm)
+  const boxRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!dialog) return
@@ -18,6 +20,9 @@ export default function ConfirmModal() {
         e.preventDefault()
         resolveConfirm(false)
       } else if (e.key === 'Enter') {
+        // A button reached with Tab answers for itself.
+        const el = document.activeElement
+        if (el instanceof HTMLButtonElement && boxRef.current?.contains(el)) return
         e.preventDefault()
         resolveConfirm(true)
       }
@@ -46,6 +51,7 @@ export default function ConfirmModal() {
       }}
     >
       <div
+        ref={boxRef}
         role="alertdialog"
         aria-modal="true"
         style={{
@@ -85,6 +91,23 @@ export default function ConfirmModal() {
           >
             {dialog.cancelLabel}
           </button>
+          {dialog.otherLabel && (
+            <button
+              data-testid="confirm-modal-other"
+              onClick={() => resolveConfirm('other')}
+              style={{
+                padding: '6px 14px',
+                fontSize: 12,
+                borderRadius: 4,
+                background: 'var(--bg-surface)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border)',
+                cursor: 'pointer',
+              }}
+            >
+              {dialog.otherLabel}
+            </button>
+          )}
           <button
             data-testid="confirm-modal-confirm"
             onClick={() => resolveConfirm(true)}

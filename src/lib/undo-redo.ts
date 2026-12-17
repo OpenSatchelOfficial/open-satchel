@@ -41,14 +41,18 @@ function applyParagraphEdits(
 }
 
 export function undo(): boolean {
-  const entry = useHistoryStore.getState().undo()
+  // Scope to the active tab so Ctrl+Z reverts the CURRENT document, not
+  // whichever tab happens to hold the global-most-recent edit (§9m).
+  const activeTabId = useTabStore.getState().activeTabId ?? undefined
+  const entry = useHistoryStore.getState().undo(activeTabId)
   if (!entry) return false
   withReplay(() => applyEntry(entry, 'before'))
   return true
 }
 
 export function redo(): boolean {
-  const entry = useHistoryStore.getState().redo()
+  const activeTabId = useTabStore.getState().activeTabId ?? undefined
+  const entry = useHistoryStore.getState().redo(activeTabId)
   if (!entry) return false
   withReplay(() => applyEntry(entry, 'after'))
   return true
@@ -56,13 +60,20 @@ export function redo(): boolean {
 
 function applyPdfSnapshot(tabId: string, snapshot: PdfHistorySnapshot): void {
   const restored = clonePdfHistorySnapshot(snapshot)
-  // Save-report fields track SAVES, not document states. Snapshots
-  // exclude them (historyStore cloneValue), so carry the CURRENT
-  // values across — undo must neither wipe the live save report nor
-  // resurrect a stale one (Session-1 degradation channel).
+  // Save-report fields track SAVES, not document states; encryption +
+  // _openedEncryptedSource are document-SECURITY metadata undo must never
+  // change (an undo that stripped `encryption` would let the next save
+  // write the file DECRYPTED over the encrypted original). Both classes
+  // are excluded from snapshots (historyStore cloneValue), so carry the
+  // CURRENT values across every undo/redo rather than letting the restore
+  // null them out (Session-1 degradation channel + the encrypted-open
+  // undo-strips-encryption security fix).
   const current = useFormatStore.getState().getFormatState<Record<string, unknown>>(tabId)
   if (current) {
-    for (const k of ['_lastSaveReport', '_postSaveNotices', '_postSaveWarning']) {
+    for (const k of [
+      '_lastSaveReport', '_postSaveNotices', '_postSaveWarning',
+      'encryption', '_openedEncryptedSource',
+    ]) {
       if (current[k] !== undefined) (restored as Record<string, unknown>)[k] = current[k]
     }
   }

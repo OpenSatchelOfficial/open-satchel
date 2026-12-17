@@ -8,15 +8,15 @@
 //   3. Run a row-scan: find horizontal runs of ≥40 consecutive dark
 //      pixels with ≥2px of whitespace above and below — classic "fill
 //      in your name" underline.
-//   4. Run a small-square scan for checkboxes: 10–22px squares whose
-//      perimeter is ≥70% dark and whose interior is ≥80% light (empty
-//      box) or ≥80% dark (checked). Skip overlapping detections.
+//   4. Look at every shape that stands on its own and keep the ones that
+//      are tick boxes, see findTickBoxes.
 //
 // Output maps pixel coordinates back to PDF user-space for direct
 // feeding into FormFieldSpec[]. Confidence field lets the UI sort
 // and filter weak hits.
 
 import type { FormFieldSpec } from './pdfForms'
+import { PAGE_CANVAS } from './pageCanvas'
 
 export interface DetectedField {
   spec: Omit<FormFieldSpec, 'name'>
@@ -41,7 +41,7 @@ export async function detectFieldsOnFlatPdf(
     const W = Math.floor(viewport.width)
     const H = Math.floor(viewport.height)
     const canvas = new OffscreenCanvas(W, H)
-    const ctx = canvas.getContext('2d')!
+    const ctx = canvas.getContext('2d', PAGE_CANVAS)!
     ctx.fillStyle = '#fff'
     ctx.fillRect(0, 0, W, H)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -127,110 +127,78 @@ export async function detectFieldsOnFlatPdf(
       }
     }
 
-    // --- Checkbox scan: dark-perimeter squares 10–22px.
-    // Sampled sparsely — step by 4px to keep it fast.
-    //
-    // A real checkbox is a STANDALONE shape: thin perimeter + light
-    // pixels just OUTSIDE the perimeter (it's drawn discrete on a
-    // background, not a chunk of a larger blob).
-    //
-    // Without that "isolated" check, the heuristic flags:
-    //   - rasterized REDACTION bars (every 10-22px sub-square inside
-    //     a solid-black region passes perimeter+interior tests with
-    //     interiorRatio≈1.0 "checked"). V2 P0 #2 saw 180 false hits
-    //     per single redaction.
-    //   - INVOICE table-grid intersections (a square that lines up
-    //     with grid lines has all 4 edges dark; cell interior is
-    //     light → "empty checkbox"). V2 P1 #4 saw 10040 false hits.
-    //
-    // Negative test: pixels just outside the perimeter, on each of
-    // the 4 sides, must be ≥70% LIGHT. Fails for redaction blobs
-    // (outside is also dark) AND for grid intersections (grid lines
-    // extend past the candidate).
-    const minSide = 10, maxSide = 22
-    const accepted: Array<{ x: number; y: number; w: number; h: number }> = []
-    for (let y = 0; y < H - maxSide; y += 4) {
-      for (let x = 0; x < W - maxSide; x += 4) {
-        // Probe a few square sizes
-        for (let side = minSide; side <= maxSide; side += 4) {
-          // Perimeter darkness ratio
-          let perimDark = 0, perimTotal = 0
-          for (let i = 0; i < side; i++) {
-            if (dark[y * W + x + i]) perimDark++
-            if (dark[(y + side - 1) * W + x + i]) perimDark++
-            perimTotal += 2
-          }
-          for (let i = 1; i < side - 1; i++) {
-            if (dark[(y + i) * W + x]) perimDark++
-            if (dark[(y + i) * W + x + side - 1]) perimDark++
-            perimTotal += 2
-          }
-          const perimRatio = perimDark / perimTotal
-          if (perimRatio < 0.7) continue
-          // Interior should be either mostly light (empty) or mostly dark (checked)
-          let interiorDark = 0, interiorTotal = 0
-          for (let iy = 2; iy < side - 2; iy++) {
-            for (let ix = 2; ix < side - 2; ix++) {
-              if (dark[(y + iy) * W + x + ix]) interiorDark++
-              interiorTotal++
-            }
-          }
-          const interiorRatio = interiorTotal > 0 ? interiorDark / interiorTotal : 0
-          const empty = interiorRatio < 0.2
-          const checked = interiorRatio > 0.8
-          if (!empty && !checked) continue
-          // Isolation check: the row 2px above the box, the row 2px
-          // below, the col 2px left, the col 2px right must each be
-          // mostly light. Real checkbox = standalone glyph; redaction
-          // blob = continuous dark; grid intersection = dark lines
-          // extending past the candidate.
-          const GAP = 2
-          const yAbove = y - GAP
-          const yBelow = y + side - 1 + GAP
-          const xLeft = x - GAP
-          const xRight = x + side - 1 + GAP
-          if (yAbove < 0 || yBelow >= H || xLeft < 0 || xRight >= W) continue
-          let outsideDark = 0
-          let outsideTotal = 0
-          for (let i = 0; i < side; i++) {
-            if (dark[yAbove * W + x + i]) outsideDark++
-            if (dark[yBelow * W + x + i]) outsideDark++
-            outsideTotal += 2
-          }
-          for (let i = 0; i < side; i++) {
-            if (dark[(y + i) * W + xLeft]) outsideDark++
-            if (dark[(y + i) * W + xRight]) outsideDark++
-            outsideTotal += 2
-          }
-          const outsideDarkRatio = outsideDark / outsideTotal
-          // Real isolated checkbox: <30% of the surrounding ring is
-          // dark. Solid blob / grid intersection: ≥30%.
-          if (outsideDarkRatio >= 0.3) continue
-          // De-dupe against already-accepted boxes
-          if (accepted.some((r) =>
-            Math.abs(r.x - x) < 8 && Math.abs(r.y - y) < 8 && Math.abs(r.w - side) < 8)) continue
-          accepted.push({ x, y, w: side, h: side })
-          const pxBbox = { x, y, w: side, h: side }
-          out.push({
-            spec: {
-              kind: 'checkbox',
-              page: pageIndex,
-              rect: pxToUserSpace(pxBbox, W, H, pageSize.width, pageSize.height),
-              defaultValue: checked,
-            },
-            confidence: perimRatio * (empty ? 0.9 : 0.85),
-            pxBbox,
-            detectedAs: 'checkbox',
-          })
-          break
-        }
-      }
+    for (const box of findTickBoxes(dark, W, H, scale)) {
+      const { ticked, ...pxBbox } = box
+      out.push({
+        spec: {
+          kind: 'checkbox',
+          page: pageIndex,
+          rect: pxToUserSpace(pxBbox, W, H, pageSize.width, pageSize.height),
+          defaultValue: ticked,
+        },
+        confidence: ticked ? 0.6 : 0.9,
+        pxBbox,
+        detectedAs: 'checkbox',
+      })
     }
 
     return out
   } finally {
     doc.destroy()
   }
+}
+
+/** Finds tick boxes in a page of dark (1) and light (0) pixels, `scale` pixels
+ *  to a point. A tick box is a shape of its own, about as wide as it is high,
+ *  with four straight sides. A letter is round or open on one of them, and the
+ *  lines of a table hang together, so they make one large shape. */
+export function findTickBoxes(
+  dark: Uint8Array,
+  W: number,
+  H: number,
+  scale: number,
+): Array<{ x: number; y: number; w: number; h: number; ticked: boolean }> {
+  const least = 6 * scale
+  const most = 18 * scale
+  const found: Array<{ x: number; y: number; w: number; h: number; ticked: boolean }> = []
+  const seen = new Uint8Array(W * H)
+  const todo: number[] = []
+  const share = (x: number, y: number, w: number, h: number): number => {
+    let count = 0
+    for (let row = y; row < y + h; row++) for (let col = x; col < x + w; col++) count += dark[row * W + col]
+    return count / (w * h)
+  }
+  for (let start = 0; start < dark.length; start++) {
+    if (!dark[start] || seen[start]) continue
+    let [left, right, top, bottom] = [W, 0, H, 0]
+    seen[start] = 1
+    todo.push(start)
+    while (todo.length > 0) {
+      const at = todo.pop() as number
+      const x = at % W
+      const y = (at - x) / W
+      if (x < left) left = x
+      if (x > right) right = x
+      if (y < top) top = y
+      if (y > bottom) bottom = y
+      for (let row = Math.max(0, y - 1); row <= Math.min(H - 1, y + 1); row++) {
+        for (let col = Math.max(0, x - 1); col <= Math.min(W - 1, x + 1); col++) {
+          const next = row * W + col
+          if (dark[next] && !seen[next]) { seen[next] = 1; todo.push(next) }
+        }
+      }
+    }
+    const w = right - left + 1
+    const h = bottom - top + 1
+    if (Math.min(w, h) < least || Math.max(w, h) > most || Math.abs(w - h) > Math.max(2, w * 0.15)) continue
+    const sides = [share(left, top, w, 1), share(left, bottom, w, 1), share(left, top, 1, h), share(right, top, 1, h)]
+    if (Math.min(...sides) < 0.7) continue
+    const edge = Math.ceil(w * 0.25)
+    const inside = share(left + edge, top + edge, w - 2 * edge, h - 2 * edge)
+    if (inside > 0.7) continue // a solid block
+    found.push({ x: left, y: top, w, h, ticked: inside > 0.08 })
+  }
+  return found
 }
 
 function pxToUserSpace(

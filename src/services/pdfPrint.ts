@@ -12,7 +12,6 @@
 
 import { getHandler } from '../formats/registry'
 import { useFormatStore } from '../stores/formatStore'
-import { stateHasManualRedactions, type ManualRedactionDocumentState } from './pdfManualRedactions'
 
 /**
  * Produce the bytes to print for a tab: the current WYSIWYG document with
@@ -54,29 +53,20 @@ export async function resolvePrintBytes(tabId: string): Promise<Uint8Array> {
  * directly would therefore ship the secret verbatim (data exports) or in the
  * clear pixels (image renders) — gauntlet PEL-1/2/3.
  *
- * So when the tab has PENDING manual redaction marks, bake them in first via
- * `save({ forPrint: true })` — which applies pending redactions (and all WYSIWYG
- * edits) and returns the bytes WITHOUT persisting / clearing history / writing
- * to disk. FAIL-CLOSED: if the bake throws (e.g. a redaction cannot be verified)
- * the error propagates and the output is refused — it NEVER falls back to the
- * un-redacted bytes (unlike resolvePrintBytes, where a print of last-loaded
- * bytes is acceptable; an export of the secret is not).
- *
- * With no pending redactions this returns the live bytes unchanged — no cost or
- * behavior change on the common path.
+ * The other unsaved changes matter too: a page that was deleted on screen must
+ * not turn up in a split or converted file. So the bytes always come from
+ * `save({ forPrint: true })`, which bakes everything in and returns the bytes
+ * WITHOUT persisting / clearing history / writing to disk. Without unsaved
+ * changes it returns the live bytes as they are. FAIL-CLOSED: if the bake throws
+ * (e.g. a redaction cannot be verified) the error propagates and the output is
+ * refused. It NEVER falls back to the un-redacted bytes (unlike
+ * resolvePrintBytes, where a print of last-loaded bytes is acceptable; an export
+ * of the secret is not).
  */
 export async function resolveOutputBytes(tabId: string): Promise<Uint8Array> {
-  const state = useFormatStore
-    .getState()
-    .getFormatState<ManualRedactionDocumentState & { pdfBytes?: Uint8Array }>(tabId)
-  if (stateHasManualRedactions(state)) {
-    const handler = getHandler('pdf')
-    if (!handler) throw new Error('PDF handler not registered')
-    // No try/catch: a failed bake must REFUSE the output, not leak.
-    return await handler.save(tabId, { forPrint: true })
-  }
-  if (!state?.pdfBytes) throw new Error('No PDF state for tab')
-  return state.pdfBytes
+  const handler = getHandler('pdf')
+  if (!handler) throw new Error('PDF handler not registered')
+  return await handler.save(tabId, { forPrint: true })
 }
 
 /**

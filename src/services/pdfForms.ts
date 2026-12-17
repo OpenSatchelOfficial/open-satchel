@@ -3,7 +3,7 @@
 // group, dropdown, signature. All positions in PDF points (origin
 // bottom-left), matching the rest of pdfOps.
 
-import { PDFDocument, PDFDict, PDFName, PDFString, PDFArray, PDFHexString } from 'pdf-lib'
+import { PDFDocument, PDFDict, PDFName, PDFString, PDFArray, PDFHexString, type PDFPage } from 'pdf-lib'
 
 export interface FormFieldActions {
   /** JavaScript to calculate field value (e.g., "AFSimple_Calculate('SUM', ['field1','field2'])") */
@@ -149,6 +149,7 @@ export async function addFormFields(bytes: Uint8Array, specs: FormFieldSpec[]): 
         if (spec.required) f.enableRequired()
         if (spec.readOnly) f.enableReadOnly()
         f.addToPage(page, box)
+        f.setFontSize(10)
         break
       }
       case 'checkbox': {
@@ -256,6 +257,11 @@ export interface FormFieldInfo {
   rect?: { x: number; y: number; width: number; height: number }
 }
 
+function annotationsOf(page: PDFPage): unknown[] {
+  const annots = page.node.Annots()
+  return annots ? Array.from({ length: annots.size() }, (_, i) => annots.lookup(i)) : []
+}
+
 /** Read back current form field values, types, and placements. */
 export async function listFormFields(bytes: Uint8Array): Promise<FormFieldInfo[]> {
   const doc = await PDFDocument.load(bytes)
@@ -288,8 +294,11 @@ export async function listFormFields(bytes: Uint8Array): Promise<FormFieldInfo[]
         if (!(w instanceof PDFDict)) continue
         const pageRef = w.get(PDFName.of('P'))
         const rectVal = w.get(PDFName.of('Rect'))
-        if (pageRef && rectVal instanceof PDFArray) {
-          const idx = pages.findIndex((p) => p.ref === pageRef)
+        if (rectVal instanceof PDFArray) {
+          // A field doesn't have to say which page it is on. The page always
+          // lists it.
+          let idx = pages.findIndex((p) => p.ref === pageRef)
+          if (idx < 0) idx = pages.findIndex((p) => annotationsOf(p).includes(w))
           if (idx >= 0) {
             page = idx
             const [x1, y1, x2, y2] = [rectVal.get(0), rectVal.get(1), rectVal.get(2), rectVal.get(3)].map((v) => (v as { asNumber?: () => number })?.asNumber?.() ?? 0)

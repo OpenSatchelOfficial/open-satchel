@@ -510,46 +510,6 @@ pub async fn engine_extract_page_fonts_from_bytes(
     Ok(fonts)
 }
 
-/// Session 4: targeted save-time extraction — find the embedded font
-/// program for `family` anywhere in the document and judge whether it
-/// can be REUSED for new text (TrueType + unicode cmap + glyph
-/// coverage of `codepoints`). The overlay bake's resolution chain
-/// tries this FIRST, before system fonts: the document's own typeface
-/// is the faithful choice. Returns a tagged status — `usable` /
-/// `unusable` (embedded but not re-encodable: the caller records
-/// font.doc_embed_unusable) / `not_found` (silent; chain proceeds).
-#[tauri::command]
-pub async fn pdf_extract_font_payload(
-    bytes: Vec<u8>,
-    family: String,
-    codepoints: Vec<u32>,
-) -> Result<crate::pdf_engine::DocFontExtraction> {
-    let out = tokio::task::spawn_blocking(move || {
-        crate::pdf_engine::extract_font_payload_from_bytes(&bytes, &family, &codepoints)
-    })
-    .await
-    .map_err(|e| AppError::Pdf(format!("extract-font-payload task panicked: {e}")))??;
-    Ok(out)
-}
-
-/// Path variant of [`pdf_extract_font_payload`] — heavy (>1 MiB)
-/// documents must not marshal their whole byte buffer through the
-/// JSON-array IPC just to look up one font program (the same
-/// inflation the engine_*_to_path commands exist to avoid).
-#[tauri::command]
-pub async fn pdf_extract_font_payload_from_path(
-    path: String,
-    family: String,
-    codepoints: Vec<u32>,
-) -> Result<crate::pdf_engine::DocFontExtraction> {
-    let out = tokio::task::spawn_blocking(move || {
-        crate::pdf_engine::extract_font_payload_from_path(&path, &family, &codepoints)
-    })
-    .await
-    .map_err(|e| AppError::Pdf(format!("extract-font-payload-path task panicked: {e}")))??;
-    Ok(out)
-}
-
 #[cfg(test)]
 mod wire_shape_tests {
     use super::*;

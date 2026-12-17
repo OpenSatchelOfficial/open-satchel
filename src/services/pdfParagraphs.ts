@@ -24,6 +24,17 @@ import { PDFDocument } from 'pdf-lib'
 import { parseContentStream, getPageContentBytes } from './contentStreamParser'
 import type { StyledRun } from './pdfParagraphEdits'
 import {
+  boxOnScreen,
+  matrixToView,
+  operatorsInView,
+  pointAt,
+  thenMatrix,
+  turnForPage,
+  turnForText,
+  type PageView,
+  type Turn,
+} from './pdfPageView'
+import {
   classifyPdfParagraphLayouts,
   type PdfParagraphLayout,
 } from './pdfLayoutIntelligence'
@@ -66,9 +77,9 @@ export interface ParagraphBox {
    *  before drawing the replacement. Avoids the white-rect-on-dark-
    *  header bug. */
   backgroundColor: string
-  /** Styled runs inferred from saved PDF drawing commands. This is used
-   *  for reopened rich-text edits whose underline/strike decorations were
-   *  saved as PDF strokes rather than as text attributes. */
+  /** The text in pieces, when some of it looks different from the rest: words in
+   *  a bold or italic font, and words with a line under or through them, which a
+   *  PDF has as drawn lines. What a piece does not say is as in the paragraph. */
   runs?: StyledRun[]
   /** Session 5 (R5b): true when this paragraph's font is EMBEDDED in
    *  the document (pdfjs translated it with missingFile === false) but
@@ -353,6 +364,47 @@ function isItalicName(fontName: string): boolean {
   return /italic|oblique/i.test(fontName)
 }
 
+/** Bold and italic as a font name says it. Only for telling the words of one
+ *  paragraph apart, so it also knows the names that TeX and older fonts use. */
+export function styleOfFontName(name: string): { bold: boolean; italic: boolean } {
+  const plain = stripSubsetPrefix(name)
+  const tex = /^(?:CM|SF|LM)(BX|B|TI|SL|BXTI|BXSL)\d/i.exec(plain)?.[1]?.toUpperCase() ?? ''
+  return {
+    bold: isBoldName(plain) || /[-,]?(?:Demi|Medi)(?![a-z])/.test(plain) || tex.startsWith('B'),
+    italic: isItalicName(plain) || /Slanted|Ital(?![a-z])|[-,](?:It|Obl)(?![a-z])/.test(plain) || /TI|SL/.test(tex),
+  }
+}
+
+/** The text of a paragraph in pieces, or nothing when it all looks the same.
+ *  `fontOf` gives the real name of a font, when it has one. */
+export function runsFromFonts(
+  lines: { str: string; fontName: string }[][],
+  fontOf: (fontName: string) => string | undefined,
+  whole: { bold: boolean; italic: boolean },
+): StyledRun[] | undefined {
+  const runs: StyledRun[] = []
+  const looks = new Set<string>()
+  lines.forEach((line, i) => {
+    if (i > 0) appendStyledRun(runs, { ...runs[runs.length - 1], text: '\n' })
+    for (const { str, fontName } of line) {
+      // pdf.js makes up some of the spaces, so they go with the text before them.
+      if (!str.trim()) {
+        appendStyledRun(runs, { ...runs[runs.length - 1], text: str })
+        continue
+      }
+      const name = fontOf(fontName)
+      const style = name ? styleOfFontName(name) : whole
+      looks.add(`${style.bold} ${style.italic}`)
+      appendStyledRun(runs, {
+        text: str,
+        ...(style.bold !== whole.bold ? { bold: style.bold } : {}),
+        ...(style.italic !== whole.italic ? { italic: style.italic } : {}),
+      })
+    }
+  })
+  return looks.size > 1 ? runs : undefined
+}
+
 /**
  * Sample the rendered canvas to infer each paragraph's text color.
  *
@@ -394,7 +446,7 @@ export async function getParagraphTextColorsFromStream(
   pdfBytes: Uint8Array,
   pageIndex: number,
   paragraphs: ParagraphBox[],
-  pageHeight: number,
+  view: PageView,
 ): Promise<Map<string, string>> {
   const out = new Map<string, string>()
   try {
@@ -402,6 +454,9 @@ export async function getParagraphTextColorsFromStream(
     const streamData = getPageContentBytes(doc, pageIndex)
     if (!streamData) return out
     const parsed = parseContentStream(streamData.bytes)
+    const inView = operatorsInView(parsed.operators, view)
+    const textRuns = parsed.textRuns.map((run) => ({ run, at: pointAt(inView[run.opIndex], run.x, run.y) }))
+    const pageHeight = view.height
     const toHex = (v: number) =>
       Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0')
 
@@ -414,11 +469,11 @@ export async function getParagraphTextColorsFromStream(
       // within a paragraph almost always share color; if they don't,
       // the user can change it manually via the upcoming color
       // picker.
-      const run = parsed.textRuns.find(
-        (r) => r.x >= xMin && r.x <= xMax && r.y >= yMinPdf && r.y <= yMaxPdf,
+      const found = textRuns.find(
+        ({ at }) => at.x >= xMin && at.x <= xMax && at.y >= yMinPdf && at.y <= yMaxPdf,
       )
-      if (!run) continue
-      const c = run.fillColor
+      if (!found) continue
+      const c = found.run.fillColor
       out.set(p.id, `#${toHex(c.r)}${toHex(c.g)}${toHex(c.b)}`)
     }
   } catch {
@@ -432,6 +487,9 @@ interface HorizontalStroke {
   x0: number
   x1: number
   y: number
+  /** Painted as a flat box, the way browsers and Word underline. Table and page
+   *  rules look the same, see `underlinesOf`. */
+  box?: boolean
 }
 
 function numericArg(value: unknown): number | null {
@@ -441,34 +499,42 @@ function numericArg(value: unknown): number | null {
 
 function sameRunDecor(a: StyledRun, b: StyledRun): boolean {
   return (
+    a.bold === b.bold &&
+    a.italic === b.italic &&
     Boolean(a.underline) === Boolean(b.underline) &&
     Boolean(a.strikethrough) === Boolean(b.strikethrough)
   )
 }
 
-function collectHorizontalStrokes(bytes: Uint8Array): HorizontalStroke[] {
+function collectHorizontalStrokes(bytes: Uint8Array, view: PageView): HorizontalStroke[] {
   const parsed = parseContentStream(bytes)
-  const strokes: HorizontalStroke[] = []
+  const inView = operatorsInView(parsed.operators, view)
+  let strokes: HorizontalStroke[] = []
+  let boxes: { x0: number; y0: number; x1: number; y1: number }[] = []
   let move: { x: number; y: number } | null = null
   let line: { x0: number; y0: number; x1: number; y1: number } | null = null
+  let white = false
+  const outer: boolean[] = []
 
-  for (const op of parsed.operators) {
+  for (const [i, op] of parsed.operators.entries()) {
+    if (op.operator === 'q') outer.push(white)
+    else if (op.operator === 'Q') white = outer.pop() ?? false
+    else if (op.operator === 'k') white = op.args.every((arg) => numericArg(arg) === 0)
+    else if (['g', 'rg', 'sc', 'scn'].includes(op.operator)) {
+      white = op.args.length > 0 && op.args.every((arg) => numericArg(arg) === 1)
+    }
     if (op.operator === 'm') {
       const x = numericArg(op.args[0])
       const y = numericArg(op.args[1])
-      move = x === null || y === null ? null : { x, y }
+      move = x === null || y === null ? null : pointAt(inView[i], x, y)
       line = null
       continue
     }
     if (op.operator === 'l' && move) {
       const x = numericArg(op.args[0])
       const y = numericArg(op.args[1])
-      line = x === null || y === null ? null : {
-        x0: move.x,
-        y0: move.y,
-        x1: x,
-        y1: y,
-      }
+      const end = x === null || y === null ? null : pointAt(inView[i], x, y)
+      line = end && { x0: move.x, y0: move.y, x1: end.x, y1: end.y }
       continue
     }
     if (op.operator === 'S' || op.operator === 's') {
@@ -478,6 +544,29 @@ function collectHorizontalStrokes(bytes: Uint8Array): HorizontalStroke[] {
         if (x1 - x0 >= 2) strokes.push({ x0, x1, y: (line.y0 + line.y1) / 2 })
       }
       line = null
+      boxes = []
+      continue
+    }
+    // A box painted over a line hides it: that is how an underline is taken off.
+    if (op.operator === 're') {
+      const [x, y, w, h] = op.args.slice(0, 4).map(numericArg)
+      if (x === null || y === null || w === null || h === null) continue
+      const [a, b] = [pointAt(inView[i], x, y), pointAt(inView[i], x + w, y + h)]
+      boxes.push({
+        x0: Math.min(a.x, b.x), y0: Math.min(a.y, b.y), x1: Math.max(a.x, b.x), y1: Math.max(a.y, b.y),
+      })
+      continue
+    }
+    if (op.operator === 'f' || op.operator === 'F' || op.operator === 'f*') {
+      strokes = strokes.filter((s) => !boxes.some((box) =>
+        s.x0 >= box.x0 - 0.5 && s.x1 <= box.x1 + 0.5 && s.y > box.y0 && s.y < box.y1))
+      for (const { x0, y0, x1, y1 } of white ? [] : boxes) {
+        const isFlat = y1 - y0 <= 2 && x1 - x0 >= Math.max(2, 3 * (y1 - y0))
+        if (isFlat) strokes.push({ x0, x1, y: (y0 + y1) / 2, box: true })
+      }
+      boxes = []
+    } else if (op.operator === 'n') {
+      boxes = []
     }
   }
 
@@ -506,6 +595,14 @@ function hasDecorationStroke(
   )
 }
 
+/** The lines that can belong to the words of `line`: a flat box that goes on past
+ *  the text is a rule or the edge of a table. */
+function underlinesOf(line: Line, strokes: HorizontalStroke[]): HorizontalStroke[] {
+  const room = line.fontSize / 2
+  return strokes.filter((stroke) =>
+    !stroke.box || (stroke.x0 >= line.x - room && stroke.x1 <= line.x + line.width + room))
+}
+
 function appendStyledRun(runs: StyledRun[], next: StyledRun): void {
   if (!next.text) return
   const last = runs[runs.length - 1]
@@ -524,8 +621,13 @@ function inferRunsForParagraph(
 ): StyledRun[] | null {
   const runs: StyledRun[] = []
   let decorated = false
+  // The bold and italic words are known already, see `runsFromFonts`.
+  const looks = (paragraph.runs ?? []).flatMap(({ text, ...look }) => Array.from({ length: text.length }, () => look))
+  let at = 0
 
   paragraph.lines.forEach((line, lineIndex) => {
+    const own = underlinesOf(line, strokes)
+    const found: { text: string; underline: boolean; strikethrough: boolean }[] = []
     for (const idx of line.itemIndices) {
       const item = items[idx]
       if (!item?.str) continue
@@ -542,17 +644,31 @@ function inferRunsForParagraph(
         const x0 = cursorX
         const x1 = cursorX + pieceWidth
         cursorX = x1
-        const underline = hasDecorationStroke(strokes, x0, x1, underlineY, geom.fontSize)
-        const strikethrough = hasDecorationStroke(strokes, x0, x1, strikeY, geom.fontSize)
-        decorated = decorated || underline || strikethrough
-        appendStyledRun(runs, {
+        found.push({
           text: piece,
-          ...(underline ? { underline: true } : {}),
-          ...(strikethrough ? { strikethrough: true } : {}),
+          underline: hasDecorationStroke(own, x0, x1, underlineY, geom.fontSize),
+          strikethrough: hasDecorationStroke(own, x0, x1, strikeY, geom.fontSize),
         })
       }
     }
-    if (lineIndex < paragraph.lines.length - 1) appendStyledRun(runs, { text: '\n' })
+    found.forEach(({ text, ...marks }, i) => {
+      // A space has a line when the words on both sides have it.
+      const around = text.trim() ? [marks] : [marks, found[i - 1], found[i + 1]]
+      const underline = around.every((piece) => piece?.underline)
+      const strikethrough = around.every((piece) => piece?.strikethrough)
+      decorated = decorated || underline || strikethrough
+      appendStyledRun(runs, {
+        ...looks[at],
+        text,
+        ...(underline ? { underline: true } : {}),
+        ...(strikethrough ? { strikethrough: true } : {}),
+      })
+      at += text.length
+    })
+    if (lineIndex < paragraph.lines.length - 1) {
+      appendStyledRun(runs, { ...looks[at], text: '\n' })
+      at += 1
+    }
   })
 
   return decorated ? runs : null
@@ -572,7 +688,7 @@ export async function getParagraphStyledRunsFromStream(
   pdfBytes: Uint8Array,
   pageIndex: number,
   paragraphs: ParagraphBox[],
-  pageHeight: number,
+  view: PageView,
   items: TextItem[],
 ): Promise<Map<string, StyledRun[]>> {
   const out = new Map<string, StyledRun[]>()
@@ -580,10 +696,10 @@ export async function getParagraphStyledRunsFromStream(
     const doc = await PDFDocument.load(pdfBytes)
     const streamData = getPageContentBytes(doc, pageIndex)
     if (!streamData) return out
-    const strokes = collectHorizontalStrokes(streamData.bytes)
+    const strokes = collectHorizontalStrokes(streamData.bytes, view)
     if (strokes.length === 0) return out
     for (const paragraph of paragraphs) {
-      const runs = inferRunsForParagraph(paragraph, items, pageHeight, strokes)
+      const runs = inferRunsForParagraph(paragraph, items, view.height, strokes)
       if (runs) out.set(paragraph.id, runs)
     }
   } catch {
@@ -605,18 +721,22 @@ export function sampleParagraphBackgrounds(
   canvas: HTMLCanvasElement,
   paragraphs: ParagraphBox[],
   pageWidth: number,
+  pageHeight: number,
+  /** How far the canvas is turned from the view the boxes are measured in. */
+  turn: Turn,
 ): ParagraphBox[] {
   const ctx = canvas.getContext('2d')
   if (!ctx || pageWidth <= 0 || canvas.width <= 0) return paragraphs
-  const scale = canvas.width / pageWidth
+  const scale = canvas.width / (turn % 180 === 0 ? pageWidth : pageHeight)
   return paragraphs.map((p) => {
     try {
+      const box = boxOnScreen(p.bbox, turn, pageWidth, pageHeight)
       // Median of bbox interior pixels — glyphs are the minority, so
       // the median channel values land on the background color.
-      const bx = Math.max(0, Math.round(p.bbox.x * scale) + 1)
-      const by = Math.max(0, Math.round(p.bbox.y * scale) + 1)
-      const bw = Math.min(canvas.width - bx, Math.max(2, Math.round(p.bbox.width * scale) - 2))
-      const bh = Math.min(canvas.height - by, Math.max(2, Math.round(p.bbox.height * scale) - 2))
+      const bx = Math.max(0, Math.round(box.x * scale) + 1)
+      const by = Math.max(0, Math.round(box.y * scale) + 1)
+      const bw = Math.min(canvas.width - bx, Math.max(2, Math.round(box.width * scale) - 2))
+      const bh = Math.min(canvas.height - by, Math.max(2, Math.round(box.height * scale) - 2))
       if (bw <= 0 || bh <= 0) return p
       const data = ctx.getImageData(bx, by, bw, bh).data
       const rs: number[] = []
@@ -650,14 +770,27 @@ export async function clusterParagraphs(
   pdfDoc: PDFDocumentProxy,
   pageIndex: number,
   options: ClusteringOptions = {},
-): Promise<{ paragraphs: ParagraphBox[]; pageWidth: number; pageHeight: number; items: TextItem[] }> {
+): Promise<{
+  paragraphs: ParagraphBox[]
+  pageWidth: number
+  pageHeight: number
+  /** The page's text, placed in `view` with y pointing up. */
+  items: TextItem[]
+  /** What the boxes are measured in, see pdfPageView.ts. */
+  view: PageView
+}> {
   const opts = { ...DEFAULT_OPTS, ...options }
   const page = await pdfDoc.getPage(pageIndex + 1)
-  const viewport = page.getViewport({ scale: 1 })
-  const pageWidth = viewport.width
-  const pageHeight = viewport.height
   const textContent = await page.getTextContent()
-  const items = textContent.items as unknown as TextItem[]
+  const written = textContent.items as unknown as TextItem[]
+  const placed = written.filter((item) => typeof item.str === 'string' && Array.isArray(item.transform))
+  const turn = turnForPage(placed, page.rotate)
+  const view = page.getViewport({ scale: 1, rotation: turn })
+  const pageWidth = view.width
+  const pageHeight = view.height
+  const toView = matrixToView(view)
+  const items = written.map((item) =>
+    Array.isArray(item.transform) ? { ...item, transform: thenMatrix(item.transform, toView) } : item)
   const styles = (textContent.styles ?? {}) as Record<string, PdfjsStyle>
 
   // Session 4 (D1a): recover real font families for fonts whose style
@@ -688,6 +821,8 @@ export async function clusterParagraphs(
       if (it.hasEOL) pendingHardBreak = true
       return
     }
+    // Text that runs another way than the rest cannot have an upright box.
+    if (turnForText(it.transform) !== 0) return
     enriched.push({
       orig: i,
       item: it,
@@ -918,8 +1053,8 @@ export async function clusterParagraphs(
     // fires on real PDFs. Fall back to three signals:
     //   1. Resolved fontFamily from the styles map (e.g. 'Helvetica-Bold')
     //   2. fontName containing 'bold'/'black'/'heavy' (covers some PDFs)
-    //   3. Large font size as a weak heading heuristic — titles/headers
-    //      are almost always bold in designed documents.
+    //   3. Large font size as a weak heading heuristic, only when the font's
+    //      real name is not known: 'Georgia' at 24 pt is not bold.
     // Session 4 (D1a): a recovered real family ('ABCDEF+Verdanq' →
     // 'Verdanq') supersedes the generic pdfjs fallback for both the
     // emitted fontFamily and the bold/italic name heuristics (real
@@ -945,7 +1080,16 @@ export async function clusterParagraphs(
     const bold =
       isBoldName(fontName) ||
       isBoldName(resolvedFamily) ||
-      medFontSize >= 20
+      (isGenericPdfjsFamily(resolvedFamily) && medFontSize >= 20)
+    const italic = isItalicName(fontName) || isItalicName(resolvedFamily)
+    const runs = runsFromFonts(
+      currentPara.map((seg) => seg.items.map((i) => i.item)),
+      (name) => {
+        const real = recoveredFamilies.get(name) ?? styles[name]?.fontFamily
+        return isGenericPdfjsFamily(real) ? undefined : real
+      },
+      { bold, italic },
+    )
     const baseId = `p_${pageIndex}_${Math.round(minX)}_${Math.round(minY)}`
     const collisionCount = paragraphIdCounts.get(baseId) ?? 0
     paragraphIdCounts.set(baseId, collisionCount + 1)
@@ -961,13 +1105,36 @@ export async function clusterParagraphs(
       fontName,
       fontFamily: normalizeFontFamily(recoveredFamily ?? style.fontFamily),
       bold,
-      italic: isItalicName(fontName) || isItalicName(resolvedFamily),
+      italic,
+      ...(runs ? { runs } : {}),
       color: '#000000',
       onDarkBackground: false,
       backgroundColor: '#ffffff',
       ...(genericFallback !== undefined ? { fontFamilyIsGenericFallback: genericFallback } : {}),
     })
     currentPara = []
+  }
+
+  // pdf.js ends a line with an empty piece of its own when the font changes
+  // right there. A heading looks like that, and so does a sentence with a bold
+  // word at the end of the line. So the text must show that it goes on: a long
+  // line that was full, in the same size, with a font the next one has too.
+  const runsOn = (above: Segment, below: Segment): boolean => {
+    const written = (seg: Segment) => seg.items.filter((it) => it.item.str.trim())
+    const fonts = new Set(written(above).map((it) => it.item.fontName))
+    const [first] = written(below)
+    if (!first || !written(below).some((it) => fonts.has(it.item.fontName))) return false
+    if (Math.abs(above.fontSize - below.fontSize) > above.fontSize * 0.1) return false
+    if (above.xRight - above.xLeft < above.fontSize * 20) return false
+    // A new item of a list, or a new "Name: value" line.
+    const start = below.items.map((it) => it.item.str).join('').trimStart()
+    if (/^(?:[-–—*\u2022\u2023\u25a0-\u25ff\uf0a7\uf0b7]|\(?\w{1,3}[.)])(?:\s|$)|^[^\s:]+(?:\s[^\s:]+){0,3}:/.test(start)) return false
+    const word = first.item.str.trim().split(/\s/)[0]
+    const room = first.geom.width * (word.length / first.item.str.length)
+    const edge = Math.max(...segments
+      .filter((seg) => seg !== above && Math.abs(seg.xLeft - above.xLeft) <= opts.columnAlignmentTolerance)
+      .map((seg) => seg.xRight))
+    return above.xRight + room > edge - above.fontSize * 0.5
   }
 
   let prev: Segment | null = null
@@ -988,7 +1155,7 @@ export async function clusterParagraphs(
       Math.max(prev.fontSize, seg.fontSize) /
       Math.max(Math.min(prev.fontSize, seg.fontSize), 1)
     const sizeCompat = fontSizeRatio <= 1.5
-    if (!seg.hardBreakBefore && colAligned && gapOk && sizeCompat) {
+    if (colAligned && gapOk && sizeCompat && (!seg.hardBreakBefore || runsOn(prev, seg))) {
       currentPara.push(seg)
     } else {
       flushPara()
@@ -1002,8 +1169,7 @@ export async function clusterParagraphs(
     pageIndex,
     pageWidth,
     pageHeight,
-    rotation: viewport.rotation ?? 0,
   })
 
-  return { paragraphs: classified, pageWidth, pageHeight, items }
+  return { paragraphs: classified, pageWidth, pageHeight, items, view }
 }

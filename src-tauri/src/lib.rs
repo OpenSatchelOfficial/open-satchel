@@ -183,8 +183,6 @@ pub fn run() {
             commands::engine::engine_render_page_with_skips_from_bytes,
             commands::engine::engine_extract_page_fonts,
             commands::engine::engine_extract_page_fonts_from_bytes,
-            commands::engine::pdf_extract_font_payload,
-            commands::engine::pdf_extract_font_payload_from_path,
             // --- PDF structural verification (ribbon-test driver) ---
             commands::verify::pdf_verify_annotation,
             commands::verify::pdf_verify_acroform,
@@ -211,6 +209,7 @@ pub fn run() {
             commands::verify::pdf_probe_glyph_procedures,
             commands::verify::pdf_probe_region_fill,
             commands::verify::pdf_strip_text_in_bboxes,
+            commands::verify::pdf_unpack_page_forms,
             commands::verify::pdf_strip_text_in_bboxes_to_path,
             commands::verify::pdf_grep_full_file,
             commands::verify::pdf_redaction_permanence_check,

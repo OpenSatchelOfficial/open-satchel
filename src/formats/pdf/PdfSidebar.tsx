@@ -8,6 +8,7 @@ import BookmarksPanel from './BookmarksPanel'
 import AttachmentsPanel from './AttachmentsPanel'
 import A11yPanel from './A11yPanel'
 import { canDeletePageBySourceIndex } from './pageDeleteGuards'
+import { PAGE_CANVAS } from '../../services/pageCanvas'
 
 type SidebarTab = 'pages' | 'bookmarks' | 'attachments' | 'a11y'
 
@@ -88,27 +89,30 @@ export default function PdfSidebar({ tabId }: FormatViewerProps) {
 
       {tab === 'pages' && (
         <div style={{ flex: 1, overflowY: 'auto', padding: 8, minHeight: 0 }}>
-          {state.pages.map((page, i) => (
-            <PageThumbnail
+          {state.pages.map((page, i) => {
+            // The viewer leaves deleted pages out when it counts.
+            const shown = state.pages.slice(0, i).filter((p) => !p.deleted).length
+            return <PageThumbnail
               key={page.pageIndex}
               pageIndex={page.pageIndex}
               displayIndex={i}
               deleted={page.deleted}
               rotation={page.rotation}
-              active={currentPage === i}
+              active={!page.deleted && currentPage === shown}
               pdfBytes={state.pdfBytes}
               isDragging={dragIndex === i}
               isDragOver={dragOverIndex === i}
-              onClick={() => setCurrentPage(i)}
+              onClick={() => { if (!page.deleted) setCurrentPage(shown) }}
               onJumpTo={() => {
                 // Double-click: select + scroll the main viewer to the page.
                 // setCurrentPage updates the active-page indicator; the
                 // scrollIntoView mirrors the BookmarksPanel/CommentsPanel
                 // navigation pattern so all "jump to page N" gestures
                 // feel identical.
-                setCurrentPage(i)
+                if (page.deleted) return
+                setCurrentPage(shown)
                 const el = document.querySelector(
-                  `[data-page-display-index="${i}"]`,
+                  `[data-page-display-index="${shown}"]`,
                 ) as HTMLElement | null
                 el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
               }}
@@ -121,7 +125,7 @@ export default function PdfSidebar({ tabId }: FormatViewerProps) {
               onDrop={() => handleDrop(i)}
               onDragEnd={handleDragEnd}
             />
-          ))}
+          })}
         </div>
       )}
       {tab === 'bookmarks' && (
@@ -227,8 +231,8 @@ function PageThumbnail({
         // Share one pdfjs document across the whole tab — viewer +
         // every thumbnail + light pages all draw from the same
         // PDFDocumentProxy.
-        const { getPdfDoc } = await import('../../components/viewer/pdfDocCache')
-        const doc = await getPdfDoc(pdfBytes)
+        const { getBlankPageDoc, getPdfDoc } = await import('../../components/viewer/pdfDocCache')
+        const doc = pageIndex < 0 ? await getBlankPageDoc() : await getPdfDoc(pdfBytes)
         if (cancelled) return
         const page = await doc.getPage(pageIndex + 1)
         if (cancelled) { page.cleanup(); return }
@@ -237,7 +241,7 @@ function PageThumbnail({
         const viewport = page.getViewport({ scale: 0.2, rotation: effectiveRotation })
         canvas.width = viewport.width
         canvas.height = viewport.height
-        const ctx = canvas.getContext('2d')!
+        const ctx = canvas.getContext('2d', PAGE_CANVAS)!
         await page.render({ canvasContext: ctx, viewport }).promise
         page.cleanup()
         setError(false)

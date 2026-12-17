@@ -1,15 +1,17 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import type { PDFDocumentProxy } from 'pdfjs-dist'
 import type { FormatViewerProps } from '../types'
 import { useFormatStore } from '../../stores/formatStore'
 import { useUIStore } from '../../stores/uiStore'
-import type { PdfFormatState } from './index'
+import type { PdfFormatState, PdfPageState } from './index'
 import PageRenderer from './PageRenderer'
 import PageRendererLight from './PageRendererLight'
 import { invalidateLightRenderCache } from './pageRendererLightCache'
-import PdfSearchBar, { type SearchOpts } from './PdfSearchBar'
+import { followScrolling } from './scrollPage'
 import { invoke } from '@tauri-apps/api/core'
 import { useTabStore } from '../../stores/tabStore'
 import { usePdfDocument } from '../../components/viewer/usePdfDocument'
+import { getBlankPageDoc } from '../../components/viewer/pdfDocCache'
 import { useViewerFeatures, installAutoScroll, EYE_PROTECTION_FILTER } from '../../services/viewerFeatures'
 import LayersPanel from '../../components/editor/LayersPanel'
 import ZoomWidget from './ZoomWidget'
@@ -22,20 +24,37 @@ import CommentsPanel from './CommentsPanel'
 // "everything reverts on Select" UX hazard and removes the white-fade
 // visual on focused spans.
 
+/** How large a page is on screen. */
+export interface PageSize {
+  width: number
+  height: number
+}
+
+/** Changes that are only in the page's layers: the picture of the file doesn't have
+ *  them. Right after a save they are kept a moment longer, until it does. */
+function hasUnsavedChanges(page: PdfPageState): boolean {
+  const kept = page as PdfPageState & { _paragraphEdits?: unknown[]; _imageEdits?: unknown[] }
+  return [
+    kept._paragraphEdits, kept._imageEdits, page._savePreviewParagraphEdits, page._savePreviewImageEdits,
+    (page.fabricJSON as { objects?: unknown[] } | null)?.objects,
+  ].some((list) => list && list.length > 0)
+}
+
 export default function PdfViewer({ tabId }: FormatViewerProps) {
   const state = useFormatStore((s) => s.data[tabId] as PdfFormatState | undefined)
   const tool = useUIStore((s) => s.tool)
-  const setCurrentPage = useUIStore((s) => s.setCurrentPage)
-  const searchVisible = useUIStore((s) => s.searchVisible)
-  const setSearchVisible = useUIStore((s) => s.setSearchVisible)
   const showLayers = useUIStore((s) => s.showLayers)
   const showComments = useUIStore((s) => s.showComments)
   const currentPage = useUIStore((s) => s.currentPage)
   const containerRef = useRef<HTMLDivElement>(null)
   const pdfDoc = usePdfDocument(state?.pdfBytes ?? null)
+  const hasBlankPage = state?.pages.some((p) => p.pageIndex < 0) ?? false
+  const [blankDoc, setBlankDoc] = useState<PDFDocumentProxy | null>(null)
+  useEffect(() => {
+    if (hasBlankPage) void getBlankPageDoc().then(setBlankDoc)
+  }, [hasBlankPage])
   const setZoom = useUIStore((s) => s.setZoom)
   const zoomFitDoneRef = useRef<string | null>(null)
-  const [searchMatches, setSearchMatches] = useState(0)
   const [fabricCanvas, setFabricCanvas] = useState<unknown>(null)
 
   // Fit-to-width on first open. PDFs with wide page geometry
@@ -80,7 +99,9 @@ export default function PdfViewer({ tabId }: FormatViewerProps) {
     let cancelled = false
     const poll = () => {
       if (cancelled) return
-      const els = [...document.querySelectorAll('canvas.lower-canvas')] as Element[]
+      const els = [...document.querySelectorAll(
+        `[data-page-display-index="${currentPage}"] canvas.lower-canvas`,
+      )] as Element[]
       for (const el of els) {
         const fiberKey = Object.keys(el).find((k) => k.startsWith('__reactFiber'))
         if (!fiberKey) continue
@@ -195,7 +216,6 @@ export default function PdfViewer({ tabId }: FormatViewerProps) {
   const LIGHT_MOUNT_THRESHOLD = 500  // mount every page as light up to 500
   const VIRT_WINDOW = 100            // ±100 pages light-mounted past 500-page threshold
   const SHARP_RADIUS = 3             // ±3 pages rendered at full DPR for smooth scroll
-  const PRELOAD_MARGIN_PX = 1500     // ≈ 1-2 viewport heights above + below
   // Active page = the same value the rest of the app reads from the
   // store. Deriving it (instead of keeping a parallel useState) means
   // any path that updates currentPage — sidebar thumbnail click,
@@ -207,72 +227,23 @@ export default function PdfViewer({ tabId }: FormatViewerProps) {
   // scroll height doesn't collapse. Placeholders default to a US-
   // letter-shaped 612×792-ish ratio at the current zoom; once the
   // real renderer mounts it overwrites the entry.
-  const [pageHeights, setPageHeights] = useState<Record<number, number>>({})
+  const [pageSizes, setPageSizes] = useState<Record<number, PageSize>>({})
   const placeholderH = (idx: number): number => {
-    return pageHeights[idx] ?? Math.round(792 * (zoom ?? 1))
+    return pageSizes[visiblePages[idx]?.pageIndex]?.height ?? Math.round(792 * (zoom ?? 1))
+  }
+  const onDimensions = (pageIndex: number) => (height: number, width: number) => {
+    setPageSizes((prev) => {
+      const old = prev[pageIndex]
+      return old?.height === height && old.width === width ? prev : { ...prev, [pageIndex]: { height, width } }
+    })
   }
   // (zoom isn't a prop here; if not in scope, we'll fall back to 792)
   const zoom = useUIStore((s) => s.zoom)
 
+  const hasDoc = !!pdfDoc && !!state
   useEffect(() => {
-    const container = containerRef.current
-    if (!container) return
-    // rootMargin expands the trigger area by PRELOAD_MARGIN_PX above
-    // and below the viewport. A page placeholder/renderer "intersects"
-    // as soon as it's within that distance, so setActivePageIdx fires
-    // long before the page is actually visible — the next render's
-    // window-shift mounts the renderer + canvas paints in time.
-    let pending = false
-    const updateCurrentFromViewportCenter = () => {
-      if (pending) return
-      pending = true
-      requestAnimationFrame(() => {
-        pending = false
-        const wrappers = container.querySelectorAll<HTMLElement>('[data-page-display-index]')
-        const cRect = container.getBoundingClientRect()
-        const center = cRect.top + cRect.height / 2
-        let bestIdx = -1
-        let bestDist = Infinity
-        wrappers.forEach((el) => {
-          const r = el.getBoundingClientRect()
-          const elCenter = r.top + r.height / 2
-          const dist = Math.abs(elCenter - center)
-          if (dist < bestDist) {
-            bestDist = dist
-            bestIdx = Number(el.dataset.pageDisplayIndex)
-          }
-        })
-        if (bestIdx >= 0 && !isNaN(bestIdx)) {
-          setCurrentPage(bestIdx)
-        }
-      })
-    }
-
-    const margin = `${PRELOAD_MARGIN_PX}px 0px ${PRELOAD_MARGIN_PX}px 0px`
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          updateCurrentFromViewportCenter()
-        }
-      },
-      { root: container, threshold: 0.1, rootMargin: margin }
-    )
-    const pageEls = container.querySelectorAll('[data-page-display-index]')
-    pageEls.forEach((el) => observer.observe(el))
-
-    // A plain scroll listener computes the active page from the actual
-    // viewport center. The IntersectionObserver above only wakes this
-    // calculation; it does not choose from the preload margin, because
-    // doing so can promote a lower page while the user scrolls upward and
-    // make scroll anchoring feel like it snapped toward the bottom.
-    const onScroll = updateCurrentFromViewportCenter
-    container.addEventListener('scroll', onScroll, { passive: true })
-
-    return () => {
-      observer.disconnect()
-      container.removeEventListener('scroll', onScroll)
-    }
-  }, [visiblePages.length, setCurrentPage])
+    if (hasDoc && containerRef.current) return followScrolling(containerRef.current)
+  }, [hasDoc, tabId, visiblePages.length])
 
   const isInWindow = (idx: number): boolean => {
     if (visiblePages.length <= LIGHT_MOUNT_THRESHOLD) return true
@@ -290,15 +261,19 @@ export default function PdfViewer({ tabId }: FormatViewerProps) {
   // page is a full PageRenderer" behavior so there's zero regression
   // risk on the common case (5-page proposal, 1-page invoice, w-9
   // form, etc.).
-  const isFullMount = (idx: number): boolean => {
-    if (visiblePages.length <= FULL_MOUNT_THRESHOLD) return true
-    return idx === currentPage
-  }
+  //
+  // A page with changes that are not saved yet stays a full one while it is
+  // near: only the full renderer can show them.
+  const isOpen = (idx: number): boolean =>
+    visiblePages.length <= FULL_MOUNT_THRESHOLD || idx === currentPage
+  const isFullMount = (idx: number): boolean =>
+    isOpen(idx) || (Math.abs(idx - currentPage) <= SHARP_RADIUS && hasUnsavedChanges(visiblePages[idx]))
 
   // Tab metadata for the path-based render (Rust side reads from
   // disk, no IPC byte transfer for big docs).
   const filePath = useTabStore((s) => s.tabs.find((t) => t.id === tabId)?.filePath)
-  const isDirty = useTabStore((s) => s.tabs.find((t) => t.id === tabId)?.isDirty ?? false)
+  const hasUnsavedEdits = useTabStore((s) => s.tabs.find((t) => t.id === tabId)?.isDirty ?? false)
+  const isDirty = hasUnsavedEdits || state?._diskIsNewer === true
 
   // Prefetch hint: when currentPage settles, queue Rust render jobs
   // for the next +N and previous -N pages at the current zoom.
@@ -366,45 +341,8 @@ export default function PdfViewer({ tabId }: FormatViewerProps) {
     }
   }, [filePath, isDirty])
 
-  // Ctrl+F for find, Ctrl+H for find & replace
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
-        e.preventDefault()
-        useUIStore.getState().toggleSearch()
-      } else if ((e.ctrlKey || e.metaKey) && e.key === 'h') {
-        e.preventDefault()
-        useUIStore.getState().openReplace()
-      }
-    }
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [])
-
-  const handleSearch = useCallback(async (query: string, _matchIndex: number, opts: SearchOpts) => {
-    if (!pdfDoc || query.length < 2) { setSearchMatches(0); return }
-    let source = query
-    if (!opts.regex) source = source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    if (opts.wholeWord) source = `\\b(?:${source})\\b`
-    let re: RegExp
-    try {
-      re = new RegExp(source, 'g' + (opts.caseSensitive ? '' : 'i'))
-    } catch {
-      // Invalid user regex — treat as zero matches rather than throwing
-      setSearchMatches(0)
-      return
-    }
-    let total = 0
-    for (let i = 1; i <= pdfDoc.numPages; i++) {
-      const page = await pdfDoc.getPage(i)
-      const textContent = await page.getTextContent()
-      const text = textContent.items.map((item: any) => item.str).join(' ')
-      const matches = text.match(re)
-      if (matches) total += matches.length
-      page.cleanup()
-    }
-    setSearchMatches(total)
-  }, [pdfDoc])
+  // Ctrl+F and Ctrl+H live in hooks/useKeyboardShortcuts.ts. A second handler
+  // here used to open another search box on top.
 
   if (!pdfDoc || !state) {
     return (
@@ -417,12 +355,6 @@ export default function PdfViewer({ tabId }: FormatViewerProps) {
   return (
     <div style={{ display: 'flex', height: '100%', width: '100%' }}>
       <div style={{ position: 'relative', flex: 1, minWidth: 0, overflow: 'hidden' }}>
-        <PdfSearchBar
-          visible={searchVisible}
-          onClose={() => setSearchVisible(false)}
-          onSearch={handleSearch}
-          totalMatches={searchMatches}
-        />
         <FindReplaceDialog tabId={tabId} />
         <div
           ref={containerRef}
@@ -434,7 +366,8 @@ export default function PdfViewer({ tabId }: FormatViewerProps) {
           }}
         >
           {visiblePages.map((page, displayIndex) => {
-            if (!isInWindow(displayIndex)) {
+            const doc = page.pageIndex < 0 ? blankDoc : pdfDoc
+            if (!isInWindow(displayIndex) || !doc) {
               // Outside the mount window — bare gray slot of correct
               // height to keep scroll geometry stable. No "Page N"
               // text (Acrobat shows the same: blank rectangle that
@@ -459,13 +392,13 @@ export default function PdfViewer({ tabId }: FormatViewerProps) {
                 <PageRenderer
                   key={page.pageIndex}
                   tabId={tabId}
-                  pdfDoc={pdfDoc}
+                  pdfDoc={doc}
                   pageIndex={page.pageIndex}
                   displayIndex={displayIndex}
                   rotation={page.rotation}
-                  onDimensions={(h) => {
-                    setPageHeights((prev) => prev[displayIndex] === h ? prev : { ...prev, [displayIndex]: h })
-                  }}
+                  open={isOpen(displayIndex)}
+                  knownSize={pageSizes[page.pageIndex]}
+                  onDimensions={onDimensions(page.pageIndex)}
                 />
               )
             }
@@ -473,14 +406,13 @@ export default function PdfViewer({ tabId }: FormatViewerProps) {
               <PageRendererLight
                 key={page.pageIndex}
                 tabId={tabId}
-                pdfDoc={pdfDoc}
+                pdfDoc={doc}
                 pageIndex={page.pageIndex}
                 displayIndex={displayIndex}
                 rotation={page.rotation}
                 nearActive={Math.abs(displayIndex - currentPage) <= SHARP_RADIUS}
-                onDimensions={(h) => {
-                  setPageHeights((prev) => prev[displayIndex] === h ? prev : { ...prev, [displayIndex]: h })
-                }}
+                knownSize={pageSizes[page.pageIndex]}
+                onDimensions={onDimensions(page.pageIndex)}
               />
             )
           })}

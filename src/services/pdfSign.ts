@@ -362,12 +362,14 @@ export interface VerifyResult {
   reason?: string
   location?: string
   signedAt?: string
-  /** PKCS#7 signature chain was well-formed and internally consistent. */
+  /** The signer's public key confirms the signature. Says nothing about
+   *  who the signer is: no certificate chain is checked. */
   signatureValid: boolean
-  /** SHA-256 hash of the ByteRange-covered bytes matches the signature's
-   *  attested hash. This is the "document hasn't been tampered with
-   *  since signing" check. */
+  /** The signed bytes still hash to the value that was signed. */
   documentUnmodified: boolean
+  /** Nothing follows the signed bytes. False when the file was added to
+   *  after signing, which later signatures and later edits both do. */
+  coversWholeFile: boolean
   /** Certificate is within its validity window right now. */
   certValidNow: boolean
   /** Subject and issuer as parsed from the cert (self-signed → same). */
@@ -415,14 +417,7 @@ export async function verifySignatures(bytes: Uint8Array): Promise<VerifyResult[
     const name = parseStringField(dictText, 'Name')
     const signedAt = parseStringField(dictText, 'M')
     const certified = /\/Reference\b/.test(dictText)
-    let certifyLevel: 1 | 2 | 3 | undefined
-    if (certified) {
-      const mdp = /\/TransformMethod\s*\/DocMDP[\s\S]{0,200}?\/P\s*(\d)/.exec(dictText)
-      if (mdp) {
-        const n = Number(mdp[1])
-        if (n === 1 || n === 2 || n === 3) certifyLevel = n
-      }
-    }
+    const certifyLevel = parseDocMdpLevel(dictText)
 
     let signatureValid = false
     let documentUnmodified = false
@@ -433,49 +428,58 @@ export async function verifySignatures(bytes: Uint8Array): Promise<VerifyResult[
     let summary: VerifyResult['summary'] = 'error'
     let parsedForResult: ParsedPkcs7 | null = null
 
+    let coversWholeFile = false
+
     try {
-      if (contentsHex && byteRange && byteRange.length === 4) {
-        const covered = concatCoveredBytes(bytes, byteRange)
-        const coveredHash = await sha256(covered)
-        const p7der = hexToBytes(contentsHex)
-        const p7 = parsePkcs7(p7der)
+      const coverage = contentsHex && byteRange ? checkCoverage(bytes, byteRange, start, end) : null
+      if (!contentsHex || !byteRange || !coverage) {
+        message = 'Signature dict missing /Contents or /ByteRange.'
+      } else if (coverage === 'bad') {
+        summary = 'invalid'
+        message = 'This signature does not cover the parts of the file that it should, so it proves nothing.'
+      } else {
+        coversWholeFile = coverage === 'whole'
+        const p7 = parsePkcs7(hexToDer(contentsHex))
         parsedForResult = p7
-        if (p7) {
+        if (!p7) {
+          message = 'Not checked. Open Satchel could not read this type of signature.'
+        } else if (p7.check === 'unsupported') {
+          subject = p7.subject
+          issuer = p7.issuer
+          message = 'Not checked. Open Satchel cannot check this type of signature yet.'
+        } else {
           subject = p7.subject
           issuer = p7.issuer
           certValidNow = p7.validNotBefore <= Date.now() && Date.now() <= p7.validNotAfter
-          signatureValid = p7.signatureValid
-          documentUnmodified = bytesEqual(coveredHash, p7.messageDigest)
-          if (!documentUnmodified) {
-            summary = 'modified'
-            message = 'Document was modified after signing.'
-          } else if (!signatureValid) {
+          signatureValid = p7.check === 'valid'
+          const signedHash = signatureValid && p7.hashName
+            ? await digest(p7.hashName, concatCoveredBytes(bytes, byteRange))
+            : null
+          documentUnmodified = !!signedHash && bytesEqual(signedHash, p7.messageDigest)
+          if (!signatureValid) {
             summary = 'invalid'
             message = 'Signature failed cryptographic verification.'
+          } else if (!documentUnmodified) {
+            summary = 'modified'
+            message = 'Document was modified after signing.'
+          } else if (!coversWholeFile) {
+            summary = 'valid-untrusted'
+            message = 'The signed part is unchanged, but more was added to the file after this signature. Later signatures do that, and so do later edits.'
           } else if (!certValidNow) {
             summary = 'valid-untrusted'
             message = 'Signature is valid but the certificate is outside its validity window.'
+          } else if (isTrusted(p7.certFingerprint)) {
+            summary = 'valid'
+            message = 'Cryptographically valid. Signer is in your trust store.'
           } else {
-            // Trust-store lookup: a user who previously ran
-            // "Trust this signer" on this exact cert (or an entry
-            // bundled via the AATL snapshot once we ship one) gets
-            // upgraded from valid-untrusted → valid.
-            const userTrusted = isTrusted(p7.certFingerprint)
-            if (p7.selfSigned && !userTrusted) {
-              summary = 'valid-untrusted'
-              message = 'Cryptographically valid. Self-signed - trust this signer manually to remove the warning.'
-            } else {
-              summary = 'valid'
-              message = userTrusted
-                ? 'Cryptographically valid. Signer is in your trust store.'
-                : 'Cryptographically valid. Trusted CA chain.'
-            }
+            // No chain is built or checked here, so an issuer name in the
+            // certificate is only a claim. Never call it trusted.
+            summary = 'valid-untrusted'
+            message = p7.selfSigned
+              ? 'Cryptographically valid, but self-signed. Nothing here confirms who the signer is.'
+              : 'Cryptographically valid, but Open Satchel does not check who issued the certificate. Confirm the signer another way.'
           }
-        } else {
-          message = 'Could not parse PKCS#7 signature envelope.'
         }
-      } else {
-        message = 'Signature dict missing /Contents or /ByteRange.'
       }
     } catch (e) {
       message = e instanceof Error ? `Verification error: ${e.message}` : 'Verification error.'
@@ -485,7 +489,7 @@ export async function verifySignatures(bytes: Uint8Array): Promise<VerifyResult[
       fieldName: `Signature${i + 1}`,
       signerName: name,
       reason, location, signedAt: cleanPdfDate(signedAt),
-      signatureValid, documentUnmodified, certValidNow,
+      signatureValid, documentUnmodified, coversWholeFile, certValidNow,
       subject, issuer, summary, message,
       certified, certifyLevel,
       certFingerprint: parsedForResult?.certFingerprint,
@@ -601,13 +605,40 @@ function asNumberArray(v: unknown): number[] | null {
   return parts
 }
 
-function hexToBytes(hex: string): Uint8Array {
-  // Trim trailing zeros + spaces; PDF often pads the hex to a fixed size.
-  const clean = hex.replace(/\s+/g, '').replace(/0+$/, '')
-  const even = clean.length % 2 === 0 ? clean : clean + '0'
-  const out = new Uint8Array(even.length / 2)
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(even.slice(i * 2, i * 2 + 2), 16)
-  return out
+/** The DER inside a /Contents hex string. The hex is zero-padded to a fixed
+ *  size, and a signature can itself end in zeros, so the length in the DER
+ *  header decides where it stops. */
+export function hexToDer(hex: string): Uint8Array {
+  const clean = hex.replace(/\s+/g, '')
+  const out = new Uint8Array(clean.length >> 1)
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16)
+  const first = out[1] ?? 0
+  if (first < 0x80) return out.subarray(0, 2 + first)
+  const size = first & 0x7f
+  if (size === 0 || size > 4) return out
+  let length = 0
+  for (let i = 0; i < size; i++) length = length * 256 + (out[2 + i] ?? 0)
+  return out.subarray(0, 2 + size + length)
+}
+
+/** Read the DocMDP certification /P level (1 = no changes, 2 = form
+ *  fill + signing, 3 = + annotations) from a signature dictionary's flat
+ *  text. Returns undefined when there is no DocMDP transform (an
+ *  approval or FieldMDP-only signature does not restrict the whole doc).
+ *
+ *  FAIL-CLOSED: when a DocMDP transform IS present but its /P integer
+ *  cannot be read, returns 1 (the most restrictive level) so the
+ *  destructive-save refusal still fires. The prior code bounded the
+ *  /DocMDP -> /P search to 200 chars, so a fat /TransformParams
+ *  (/Digest, /V, extra keys, indirect refs) pushed /P out of range,
+ *  left the level undefined, and SILENTLY disabled the save-refusal on a
+ *  /P=1 certified document. Pure + exported for unit testing. */
+export function parseDocMdpLevel(dictText: string): 1 | 2 | 3 | undefined {
+  if (!/\/TransformMethod\s*\/DocMDP/.test(dictText)) return undefined
+  // Unbounded, non-greedy: the first /P <digit> after the DocMDP marker.
+  const mdp = /\/TransformMethod\s*\/DocMDP[\s\S]*?\/P\s*(\d)/.exec(dictText)
+  const n = mdp ? Number(mdp[1]) : NaN
+  return n === 1 || n === 2 || n === 3 ? (n as 1 | 2 | 3) : 1
 }
 
 function concatCoveredBytes(bytes: Uint8Array, br: number[]): Uint8Array {
@@ -621,8 +652,33 @@ function concatCoveredBytes(bytes: Uint8Array, br: number[]): Uint8Array {
   return out
 }
 
-async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
-  const hash = await crypto.subtle.digest('SHA-256', bytes)
+/** What a /ByteRange covers. The only bytes it may leave out are this
+ *  signature's own /Contents string: 'whole' when nothing follows it, 'part'
+ *  when the file was added to later, 'bad' for anything else. */
+export function checkCoverage(
+  bytes: Uint8Array,
+  byteRange: number[],
+  dictStart: number,
+  dictEnd: number,
+): 'whole' | 'part' | 'bad' {
+  if (byteRange.length !== 4) return 'bad'
+  const [s1, l1, s2, l2] = byteRange
+  const end = s2 + l2
+  if (s1 !== 0 || l1 <= dictStart || s2 <= l1 || s2 >= dictEnd || end < dictEnd || end > bytes.length) return 'bad'
+  if (bytes[l1] !== 0x3c || bytes[s2 - 1] !== 0x3e) return 'bad'
+  const before = new TextDecoder('latin1').decode(bytes.subarray(dictStart, l1))
+  if (!/\/Contents\s*$/.test(before)) return 'bad'
+  for (let i = l1 + 1; i < s2 - 1; i++) {
+    const c = bytes[i]
+    const isHex = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+    if (!isHex && c > 0x20) return 'bad'
+  }
+  for (let i = end; i < bytes.length; i++) if (bytes[i] > 0x20) return 'part'
+  return 'whole'
+}
+
+async function digest(name: string, bytes: Uint8Array): Promise<Uint8Array> {
+  const hash = await crypto.subtle.digest(name, bytes as BufferSource)
   return new Uint8Array(hash)
 }
 
@@ -633,8 +689,10 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 interface ParsedPkcs7 {
-  signatureValid: boolean
+  check: SignerCheck['check']
   messageDigest: Uint8Array
+  /** WebCrypto name of the digest the signer used. */
+  hashName?: string
   subject: string
   issuer: string
   selfSigned: boolean
@@ -645,6 +703,100 @@ interface ParsedPkcs7 {
   certFingerprint: string
 }
 
+interface SignerCheck {
+  check: 'valid' | 'invalid' | 'unsupported'
+  /** The signed document hash. Only filled in from attributes that the
+   *  signature itself covers. */
+  messageDigest: Uint8Array
+  hashName?: string
+}
+
+const DIGESTS: Record<string, { hashName: string; create: () => forge.md.MessageDigest }> = {
+  '1.3.14.3.2.26': { hashName: 'SHA-1', create: () => forge.md.sha1.create() },
+  '2.16.840.1.101.3.4.2.1': { hashName: 'SHA-256', create: () => forge.md.sha256.create() },
+  '2.16.840.1.101.3.4.2.2': { hashName: 'SHA-384', create: () => forge.md.sha384.create() },
+  '2.16.840.1.101.3.4.2.3': { hashName: 'SHA-512', create: () => forge.md.sha512.create() },
+}
+
+/** RSA with PKCS#1 v1.5 padding, named alone or together with its digest. */
+const RSA_PKCS1_OIDS = new Set([
+  '1.2.840.113549.1.1.1',
+  '1.2.840.113549.1.1.5',
+  '1.2.840.113549.1.1.11',
+  '1.2.840.113549.1.1.12',
+  '1.2.840.113549.1.1.13',
+])
+
+const CMS_DATA_OID = '1.2.840.113549.1.7.1'
+const CONTENT_TYPE_ATTR = '1.2.840.113549.1.9.3'
+const MESSAGE_DIGEST_ATTR = '1.2.840.113549.1.9.4'
+
+/** The single value of a signed attribute, or null if it is missing,
+ *  repeated or has more than one value. */
+function signedAttribute(attrs: forge.asn1.Asn1[], oid: string): forge.asn1.Asn1 | null {
+  const found = attrs.filter((attr) => {
+    const parts = attr.value as forge.asn1.Asn1[]
+    return Array.isArray(parts) && forge.asn1.derToOid(parts[0].value as string) === oid
+  })
+  if (found.length !== 1) return null
+  const values = (found[0].value as forge.asn1.Asn1[])[1]?.value as forge.asn1.Asn1[] | undefined
+  return Array.isArray(values) && values.length === 1 ? values[0] : null
+}
+
+/** Check a CMS SignerInfo (RFC 5652 §5.4): the signer's public key must
+ *  confirm the signature over the signed attributes, and the document hash is
+ *  then read from those same attributes. Anything missing, odd or unreadable
+ *  is 'invalid' or 'unsupported', never 'valid'. */
+export function checkSignerInfo(p7: unknown, cert: forge.pki.Certificate): SignerCheck {
+  const fail = (check: 'invalid' | 'unsupported'): SignerCheck => ({ check, messageDigest: new Uint8Array() })
+  try {
+    const raw = (p7 as { rawCapture?: Record<string, unknown> }).rawCapture
+    const attrs = raw?.authenticatedAttributes as forge.asn1.Asn1[] | undefined
+    const signature = raw?.signature
+    const digestOid = raw?.digestAlgorithm
+    const algorithm = raw?.signatureAlgorithm as forge.asn1.Asn1[] | undefined
+    if (!raw || typeof signature !== 'string' || typeof digestOid !== 'string' || !algorithm?.length) return fail('invalid')
+    const digestInfo = DIGESTS[forge.asn1.derToOid(digestOid)]
+    if (!digestInfo || !RSA_PKCS1_OIDS.has(forge.asn1.derToOid(algorithm[0].value as string))) return fail('unsupported')
+    // Without signed attributes nothing here vouches for the document hash.
+    if (!attrs?.length) return fail('unsupported')
+
+    // The attributes are stored as IMPLICIT [0] but signed as a SET OF.
+    const attrSet = forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SET, true, attrs)
+    const md = digestInfo.create()
+    md.update(forge.asn1.toDer(attrSet).getBytes())
+    const publicKey = cert.publicKey as forge.pki.rsa.PublicKey
+    if (publicKey.verify(md.digest().getBytes(), signature) !== true) return fail('invalid')
+
+    const contentType = signedAttribute(attrs, CONTENT_TYPE_ATTR)
+    const signedDigest = signedAttribute(attrs, MESSAGE_DIGEST_ATTR)
+    if (!contentType || !signedDigest || typeof signedDigest.value !== 'string') return fail('invalid')
+    if (forge.asn1.derToOid(contentType.value as string) !== CMS_DATA_OID) return fail('unsupported')
+    return {
+      check: 'valid',
+      hashName: digestInfo.hashName,
+      messageDigest: Uint8Array.from(signedDigest.value, (c) => c.charCodeAt(0)),
+    }
+  } catch {
+    return fail('invalid')
+  }
+}
+
+/** The certificate the SignerInfo names. The first one in the envelope can
+ *  just as well be an issuer's. */
+function signerCertificate(
+  certs: forge.pki.Certificate[],
+  raw: Record<string, unknown>,
+): forge.pki.Certificate | undefined {
+  const serial = forge.util.bytesToHex(raw.serial as string)
+  const issuer = forge.asn1.toDer(raw.issuer as forge.asn1.Asn1).getBytes()
+  return certs.find((cert) => {
+    const tbs = (forge.pki.certificateToAsn1(cert).value as forge.asn1.Asn1[])[0].value as forge.asn1.Asn1[]
+    // version, serial, algorithm, issuer
+    return cert.serialNumber === serial && forge.asn1.toDer(tbs[3]).getBytes() === issuer
+  })
+}
+
 function parsePkcs7(der: Uint8Array): ParsedPkcs7 | null {
   try {
     // Parse cert info via forge (it handles X.509 robustly).
@@ -652,93 +804,27 @@ function parsePkcs7(der: Uint8Array): ParsedPkcs7 | null {
     const asn1 = forge.asn1.fromDer(binary, false)
     const p7 = forge.pkcs7.messageFromAsn1(asn1) as unknown as {
       certificates: forge.pki.Certificate[]
+      rawCapture: Record<string, unknown>
     }
-    if (!p7.certificates || p7.certificates.length === 0) return null
-    const cert = p7.certificates[0]
+    // A PDF signature has exactly one signer.
+    if (!Array.isArray(p7.rawCapture.signerInfos) || p7.rawCapture.signerInfos.length !== 1) return null
+    const cert = signerCertificate(p7.certificates ?? [], p7.rawCapture)
+    if (!cert) return null
     const subject = cert.subject.attributes.map((a) => `${a.shortName ?? a.name}=${a.value}`).join(', ')
     const issuer = cert.issuer.attributes.map((a) => `${a.shortName ?? a.name}=${a.value}`).join(', ')
-    const selfSigned = subject === issuer
 
-    // Extract messageDigest by walking the raw DER. forge's high-level
-    // .signers interface flatly doesn't populate for signed-data PKCS#7
-    // in v1.x, so we bypass it. The digest lives under the CMS
-    // SignerInfo → signedAttrs → Attribute(type=messageDigest) → value
-    // (OCTET STRING). Finding the messageDigest OID bytes in the DER
-    // and then reading the following OCTET STRING is a reliable way to
-    // pull it.
-    const messageDigest = extractMessageDigestFromDer(der)
-    const signatureValid = messageDigest.length === 32 || messageDigest.length === 20
-
-    // Compute the cert's SHA-256 fingerprint for trust-store lookup.
-    // Serialize the cert back to DER via forge (avoids reimplementing
-    // X.509 encoding), then hash via forge's SHA-256 (all synchronous,
-    // no crypto.subtle needed).
-    const certAsn1 = forge.pki.certificateToAsn1(cert)
-    const certDerBinary = forge.asn1.toDer(certAsn1).getBytes()
+    // SHA-256 of the certificate, for the trust-store lookup.
     const md = forge.md.sha256.create()
-    md.update(certDerBinary)
-    const certFingerprint = md.digest().toHex()
+    md.update(forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes())
 
     return {
-      signatureValid,
-      messageDigest,
-      subject, issuer, selfSigned,
+      ...checkSignerInfo(p7, cert),
+      subject, issuer, selfSigned: subject === issuer,
       validNotBefore: cert.validity.notBefore.getTime(),
       validNotAfter: cert.validity.notAfter.getTime(),
-      certFingerprint,
+      certFingerprint: md.digest().toHex(),
     }
   } catch {
     return null
   }
-}
-
-/** Scan a PKCS#7 DER blob for the messageDigest OID (1.2.840.113549.1.9.4
- *  → encoded as 06 09 2A 86 48 86 F7 0D 01 09 04) and return the raw
- *  digest bytes immediately following. */
-function extractMessageDigestFromDer(der: Uint8Array): Uint8Array {
-  // OID bytes for 1.2.840.113549.1.9.4 (PKCS#9 messageDigest)
-  const oid = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04]
-  outer: for (let i = 0; i <= der.length - oid.length; i++) {
-    for (let j = 0; j < oid.length; j++) {
-      if (der[i + j] !== oid[j]) continue outer
-    }
-    // Found the OID at position i. The enclosing Attribute structure is:
-    //   SEQUENCE {
-    //     OID messageDigest
-    //     SET {
-    //       OCTET STRING digest
-    //     }
-    //   }
-    // Walk forward from the OID's end to find the SET tag (0x31),
-    // skip its length byte(s), then the OCTET STRING tag (0x04).
-    let p = i + oid.length
-    // Skip optional padding bytes (shouldn't exist in strict DER but
-    // be safe).
-    while (p < der.length && der[p] !== 0x31) p++
-    if (p >= der.length) continue
-    // Skip SET tag + length
-    p++
-    if (p >= der.length) continue
-    if ((der[p] & 0x80) === 0) {
-      p += 1
-    } else {
-      const lenLen = der[p] & 0x7F
-      p += 1 + lenLen
-    }
-    if (p >= der.length || der[p] !== 0x04) continue // expected OCTET STRING
-    p++ // skip tag
-    // Read length
-    let len: number
-    if ((der[p] & 0x80) === 0) {
-      len = der[p]; p++
-    } else {
-      const lenLen = der[p] & 0x7F
-      p++
-      len = 0
-      for (let k = 0; k < lenLen; k++) len = (len << 8) | der[p + k]
-      p += lenLen
-    }
-    return der.slice(p, p + len)
-  }
-  return new Uint8Array()
 }

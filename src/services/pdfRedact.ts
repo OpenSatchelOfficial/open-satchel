@@ -20,6 +20,9 @@
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef, rgb } from 'pdf-lib'
 import { PRESET_PATTERNS } from './pdfRedactPatterns'
 import type { SaveDegradationCollector } from './saveDegradations'
+import { thenMatrix, turnForText, type Turn } from './pdfPageView'
+import { PAGE_CANVAS } from './pageCanvas'
+import { copyPagesOnly } from './copyPages'
 
 export interface RedactionRect {
   page: number // 0-based
@@ -126,6 +129,10 @@ export async function applyRedactions(
     })
   }
 
+  if (!forceMaskOnly && !opts?.forceRaster) {
+    bytes = await unpackPageForms(bytes, rects)
+  }
+
   // Phase 0 — harvest verification needles from the PRE-transform
   // document. If this throws (unparseable input) the save refuses:
   // a redaction we cannot later verify must not be certified.
@@ -183,6 +190,8 @@ export async function applyRedactions(
     // Phase 1 — transform. Single exit: failures set flags and fall
     // through; nothing returns early past the verification phase.
     const rasterPages = await probeRasterFallbackPages(bytes, rects, collector)
+    // Pages turned into a picture for a reason the user has been told.
+    const explained = new Set<number>()
     // cidredact (§9a): proactively route any redacted page bearing a Type3
     // glyph-procedure, an image-mask stencil, or a Form XObject carrying
     // either to the raster path. These constructs are invisible to BOTH the
@@ -195,6 +204,7 @@ export async function applyRedactions(
     const glyphProcPages = await probeGlyphProcedurePages(bytes, rects, collector)
     for (const [page, constructs] of glyphProcPages) {
       rasterPages.add(page)
+      explained.add(page)
       collector?.record({
         area: 'redact.glyph_procedure_rasterized',
         detail:
@@ -218,10 +228,14 @@ export async function applyRedactions(
     // overlap the rect, so a table border / rule elsewhere does not trip it)
     // and fail-closed (a detector failure rasterizes every redacted page).
     const vectorContentPages = await probeVectorContentPages(bytes, rects, collector)
-    for (const page of vectorContentPages) rasterPages.add(page)
+    for (const page of vectorContentPages) {
+      rasterPages.add(page)
+      explained.add(page)
+    }
     for (const page of harvest.vacuousPages) {
       if (rasterPages.has(page)) continue
       rasterPages.add(page)
+      explained.add(page)
       // Vacuous-pass guard: pdfium sees text under a region on this
       // page, but the decoded layer harvested nothing there — the
       // doc-wide check would pass vacuously. Raster is the safe
@@ -249,6 +263,11 @@ export async function applyRedactions(
       try {
         const stripOutcome = await stripTextInRedactionRects(workingBytes, textOnlyRects)
         workingBytes = stripOutcome.bytes
+        // A harvested needle is a whole line ("Account: 0000 1234"), and the
+        // strip now removes only the covered part of it. Look for that part
+        // on its own as well, or the document-wide checks would pass just
+        // because the line changed.
+        needles.push(...needlesFromRemovedText(stripOutcome.removedTexts, harvest.fullNorm, collector))
         for (const [page, count] of stripOutcome.removedByPage) {
           if (count > 0) removalPages.add(page)
         }
@@ -286,6 +305,16 @@ export async function applyRedactions(
         for (const r of finalRasterRects) {
           removalPages.add(r.page)
           rasterizedPages.add(r.page)
+        }
+        for (const page of new Set(finalRasterRects.map((r) => r.page))) {
+          if (explained.has(page)) continue
+          collector?.record({
+            area: 'redact.raster_fallback',
+            detail:
+              `page ${page + 1}: what is under the box could not be taken out on its own, ` +
+              'so the whole page was saved as a picture and its text can no longer be searched or copied',
+            pageIndex: page,
+          })
         }
       }
     }
@@ -367,6 +396,8 @@ interface StripBbox {
   width: number
   height: number
   coord_space: 'pdf'
+  /** Cut text at the box edges and take only the covered characters. */
+  precise: true
 }
 
 interface RedactionOverlapProbe {
@@ -389,31 +420,48 @@ function probeNeedsRasterFallback(probe: RedactionOverlapProbe): boolean {
   )
   if (hasRasterishObject) return true
 
+  // A shading (gradient) under the box is not decoration: it can draw a logo
+  // or a signature that a text-only strip leaves behind, so it flattens.
   const hasOnlyDecorativeVectorOverlap = types.every((kind) =>
     kind.includes('text') ||
-    kind.includes('path') ||
-    kind.includes('shading'),
+    kind.includes('path'),
   )
   return !(probe.text && hasOnlyDecorativeVectorOverlap)
 }
 
+/** The box exactly as it was drawn. It used to grow by 4 to 14 points here,
+ *  which reached into the lines above and below and removed those too. The
+ *  engine's `text_object_hit` (and `itemIntersectsRegion` below) decide what
+ *  counts as covered, including a box that sits tight on the baseline. */
 function rectsToStripBboxes(rects: RedactionRect[]): StripBbox[] {
-  const padX = 4
-  return rects.map((r) => {
-    const padBottom = 4
-    // Legacy exact-match redaction boxes can be tight to the baseline
-    // rather than the full glyph bbox. Grow those upward enough for PDFium
-    // to select the intended text object without forcing a page raster.
-    const padTop = r.height <= 16 ? 14 : 4
-    return {
-      page_index: r.page,
-      x: r.x - padX,
-      y: r.y - padBottom,
-      width: r.width + padX * 2,
-      height: r.height + padBottom + padTop,
-      coord_space: 'pdf',
-    }
-  })
+  return rects.map((r) => ({
+    page_index: r.page,
+    x: r.x,
+    y: r.y,
+    width: r.width,
+    height: r.height,
+    coord_space: 'pdf',
+    precise: true,
+  }))
+}
+
+/** Text inside a form object counts as one object with everything around it, so
+ *  a box on one word used to turn the whole page into a picture. This moves it
+ *  into the page first, where that leaves the page looking the same. Doing it
+ *  before the needles are collected lets every later check see the text. */
+async function unpackPageForms(bytes: Uint8Array, rects: RedactionRect[]): Promise<Uint8Array> {
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    const result = await invoke<{ bytes: number[]; changed: number[] }>('pdf_unpack_page_forms', {
+      bytes: Array.from(bytes),
+      pages: [...new Set(rects.map((r) => r.page))],
+    })
+    return result.changed.length > 0 ? new Uint8Array(result.bytes) : bytes
+  } catch (err) {
+    // Nothing is lost: the page is then treated as it was before.
+    console.warn('[pdfRedact] could not unpack form objects', err)
+    return bytes
+  }
 }
 
 async function probeRasterFallbackPages(
@@ -635,8 +683,8 @@ async function probeTextOverlapPages(
 async function stripTextInRedactionRects(
   bytes: Uint8Array,
   rects: RedactionRect[],
-): Promise<{ bytes: Uint8Array; removedByPage: Map<number, number> }> {
-  if (rects.length === 0) return { bytes, removedByPage: new Map() }
+): Promise<{ bytes: Uint8Array; removedByPage: Map<number, number>; removedTexts: Array<[number, string]> }> {
+  if (rects.length === 0) return { bytes, removedByPage: new Map(), removedTexts: [] }
   // pdf_strip_text_in_bboxes returns StripTextOutcome {bytes,
   // removed_by_page, removed_total} since Session 1. The redaction
   // pipeline self-checks survival via probeTextOverlapPages right
@@ -648,6 +696,7 @@ async function stripTextInRedactionRects(
     bytes: number[] | Uint8Array
     removed_by_page?: Array<[number, number]> | Record<string, number>
     removed_total?: number
+    removed_texts?: Array<[number, string]>
   }>('pdf_strip_text_in_bboxes', {
     bytes: Array.from(bytes),
     bboxes: rectsToStripBboxes(rects),
@@ -665,6 +714,7 @@ async function stripTextInRedactionRects(
   return {
     bytes: out instanceof Uint8Array ? out : new Uint8Array(out),
     removedByPage,
+    removedTexts: outcome.removed_texts ?? [],
   }
 }
 
@@ -813,11 +863,14 @@ async function rasterizeRedactionPages(
   let droppedOtherAnnots = 0
   const interactivityPages = new Set<number>()
 
+  // A link to a redacted page must not bring the old page along.
+  const untouched = sourcePages.map((_, i) => i).filter((i) => !redactedPages.has(i))
+  const copies = await copyPagesOnly(dest, source, untouched)
+
   try {
     for (let i = 0; i < sourcePages.length; i++) {
       if (!redactedPages.has(i)) {
-        const [copied] = await dest.copyPages(source, [i])
-        dest.addPage(copied)
+        dest.addPage(copies[untouched.indexOf(i)])
         continue
       }
       const pageRects = rects.filter((rr) => rr.page === i)
@@ -862,7 +915,7 @@ async function rasterizeRedactionPages(
         const canvas = document.createElement('canvas')
         canvas.width = viewport.width
         canvas.height = viewport.height
-        const ctx = canvas.getContext('2d')
+        const ctx = canvas.getContext('2d', PAGE_CANVAS)
         if (!ctx) throw new Error('2d canvas context unavailable for redaction render')
         await pjsPage.render({ canvasContext: ctx, viewport }).promise
         const dataUrl = canvas.toDataURL('image/png')
@@ -873,11 +926,13 @@ async function rasterizeRedactionPages(
         // BURN the redaction into the PIXELS before embedding. A vector
         // rectangle drawn over the image hides but does not remove the
         // content — the secret pixels would ship inside the image XObject,
-        // recoverable with any image extractor (gate-2 P0). Burn the same
-        // padded geometry the text strip uses so partial glyphs (ascenders
-        // above a tight box) cannot survive at the pixel level either.
+        // recoverable with any image extractor (gate-2 P0). Where the box
+        // covers text, the burn grows to the full height of that line so
+        // partial glyphs (ascenders above a tight box) cannot survive at the
+        // pixel level either.
+        const pageItems = textItemsOf(await pjsPage.getTextContent())
         const burns = pageRects.map((r) => ({
-          bbox: rectsToStripBboxes([r])[0],
+          bbox: burnBoxFor(r, pageItems),
           color: r.color ?? ([0, 0, 0] as [number, number, number]),
         }))
         burnedPng = await burnRegionsIntoPng(png, burns, transform)
@@ -1074,12 +1129,78 @@ export function classifyHarvestedNeedles(
   }
 }
 
-interface PdfSpaceTextItem {
+/** Needles for the exact text the engine removed. */
+export function needlesFromRemovedText(
+  removed: Array<[number, string]>,
+  fullNorm: string,
+  collector?: SaveDegradationCollector,
+): RedactionNeedle[] {
+  const counts = new Map<string, number>()
+  const byKey = new Map<string, RedactionNeedle>()
+  for (const [pageIndex, raw] of removed) {
+    const text = raw.trim()
+    const norm = normalizeRedactionText(text)
+    // Under 4 characters says nothing document-wide; the region checks own it.
+    if (norm.length < 4) continue
+    counts.set(norm, (counts.get(norm) ?? 0) + 1)
+    const key = `${pageIndex}\u0000${norm}`
+    if (byKey.has(key)) continue
+    // One plain word cut out of a sentence ("open", "regular") also turns up
+    // inside font programs, where a byte-level hit would block the save for
+    // nothing. Numbers, addresses and longer phrases get the byte scan.
+    const distinctive = /[\d@]/.test(text) || /\S\s+\S/.test(text)
+    byKey.set(key, { text, norm, pageIndex, docWide: true, rustLayer: distinctive })
+  }
+  const needles = [...byKey.values()]
+  classifyHarvestedNeedles(needles, fullNorm, counts, collector)
+  return needles
+}
+
+export interface PdfSpaceTextItem {
   str: string
+  /** Where it starts, on the page turned by `turn`. */
   x: number
   y: number
   width: number
   height: number
+  /** Plain left-to-right text once the page is turned by `turn`. Anything
+   *  slanted or mirrored gets the widest overlap test instead of the precise
+   *  one. */
+  upright: boolean
+  /** How far the page has to be turned for the text to read normally. */
+  turn: Turn
+}
+
+/** A box on the page, as it lies when the page is turned. */
+function turnedRegion({ x, y, width, height }: Region, turn: Turn): Region {
+  switch (turn) {
+    case 90: return { x: y, y: -x - width, width: height, height: width }
+    case 180: return { x: -x - width, y: -y - height, width, height }
+    case 270: return { x: -y - height, y: x, width: height, height: width }
+    default: return { x, y, width, height }
+  }
+}
+
+/** pdfjs text content as items in PDF space (bottom-left origin;
+ *  transform[4]/[5] = glyph origin). */
+export function textItemsOf(content: { items: unknown[] }): PdfSpaceTextItem[] {
+  const items: PdfSpaceTextItem[] = []
+  for (const raw of content.items as Array<Record<string, unknown>>) {
+    const str = typeof raw.str === 'string' ? raw.str : ''
+    if (!str) continue
+    const tx = Array.isArray(raw.transform) ? (raw.transform as number[]).map((n) => Number(n) || 0) : null
+    const width = typeof raw.width === 'number' ? raw.width : 0
+    const height = typeof raw.height === 'number' ? raw.height : 0
+    const turn = tx ? turnForText(tx) : 0
+    const [cos, sin] = { 0: [1, 0], 90: [0, 1], 180: [-1, 0], 270: [0, -1] }[turn]
+    const [a, b, c, d] = tx ? thenMatrix(tx, [cos, -sin, sin, cos, 0, 0]) : [0, 0, 0, 0]
+    const upright =
+      height > 0 && width > 0 && a > 0 && d > 0 && Math.abs(b) < 1e-3 && Math.abs(c) < 1e-3
+    const at = { x: tx?.[4] ?? 0, y: tx?.[5] ?? 0, width: 0, height: 0 }
+    const { x, y } = upright ? turnedRegion(at, turn) : at
+    items.push({ str, x: x + 0, y: y + 0, width, height, upright, turn: upright ? turn : 0 })
+  }
+  return items
 }
 
 interface DocTextSnapshot {
@@ -1102,21 +1223,8 @@ async function snapshotDocText(bytes: Uint8Array): Promise<DocTextSnapshot> {
     for (let p = 1; p <= doc.numPages; p++) {
       const page = await doc.getPage(p)
       const content = await page.getTextContent()
-      const items: PdfSpaceTextItem[] = []
-      let pageText = ''
-      for (const raw of content.items as Array<Record<string, unknown>>) {
-        const str = typeof raw.str === 'string' ? raw.str : ''
-        if (!str) continue
-        const tx = Array.isArray(raw.transform) ? (raw.transform as number[]) : null
-        items.push({
-          str,
-          x: tx ? Number(tx[4]) || 0 : 0,
-          y: tx ? Number(tx[5]) || 0 : 0,
-          width: typeof raw.width === 'number' ? raw.width : 0,
-          height: typeof raw.height === 'number' ? raw.height : 0,
-        })
-        pageText += str
-      }
+      const items = textItemsOf(content)
+      const pageText = items.map((item) => item.str).join('')
       pageItems.set(p - 1, items)
       const norm = normalizeRedactionText(pageText)
       pageNorms.set(p - 1, norm)
@@ -1135,7 +1243,7 @@ interface Region {
   height: number
 }
 
-/** Verification uses the SAME padded geometry the strip uses, so
+/** Verification uses the SAME geometry the strip uses, so
  *  anything pdfium was asked to remove is checked for survival. */
 function regionsByPageOf(rects: RedactionRect[]): Map<number, Region[]> {
   const map = new Map<number, Region[]>()
@@ -1147,10 +1255,25 @@ function regionsByPageOf(rects: RedactionRect[]): Map<number, Region[]> {
   return map
 }
 
-function itemIntersectsRegion(item: PdfSpaceTextItem, region: Region): boolean {
+/** Does a region cover this text? Same rule as `text_object_hit` in the
+ *  engine: reaching the middle of the letters counts, grazing the line above
+ *  or below does not. Item widths include the blank space beside the first
+ *  and last letter, so the sideways slack is a little larger than there. It is
+ *  never more than a quarter of the item, so no item can slip through whole. */
+export function itemIntersectsRegion(item: PdfSpaceTextItem, box: Region): boolean {
+  const region = turnedRegion(box, item.turn)
+  const h = Math.max(item.height, 1)
+  if (item.upright) {
+    const slack = Math.min(item.width * 0.25, 0.5 + 0.12 * h)
+    if (item.x + slack >= region.x + region.width) return false
+    if (item.x + item.width - slack <= region.x) return false
+    const top = region.y + region.height
+    const reachesMiddle = region.y < item.y + 0.6 * h && top > item.y + 0.1 * h
+    const covered = Math.min(top, item.y + 0.75 * h) - Math.max(region.y, item.y - 0.2 * h)
+    return reachesMiddle || covered > 0.35 * h
+  }
   // transform[5] is the BASELINE y: ascenders extend up by ~height,
   // descenders below by ~0.2×height.
-  const h = Math.max(item.height, 1)
   const itemY0 = item.y - 0.2 * h
   const itemY1 = item.y + Math.max(item.height, 0.5)
   const itemX0 = item.x
@@ -1161,6 +1284,25 @@ function itemIntersectsRegion(item: PdfSpaceTextItem, region: Region): boolean {
     itemY0 < region.y + region.height &&
     itemY1 > region.y
   )
+}
+
+/** Where to paint on a flattened page: the box plus a point, grown to the
+ *  full height of any line it covers. Turned text keeps a wide margin. */
+export function burnBoxFor(rect: Region, items: PdfSpaceTextItem[]): Region {
+  let x0 = rect.x - 1
+  let y0 = rect.y - 1
+  let x1 = rect.x + rect.width + 1
+  let y1 = rect.y + rect.height + 1
+  for (const item of items) {
+    if (!item.str.trim() || !itemIntersectsRegion(item, rect)) continue
+    const level = item.upright && item.turn === 0
+    const side = level ? Math.min(4, 0.25 * item.height) : 4
+    x0 = Math.min(x0, rect.x - side)
+    x1 = Math.max(x1, rect.x + rect.width + side)
+    y0 = Math.min(y0, level ? item.y - 0.25 * item.height : rect.y - 4)
+    y1 = Math.max(y1, level ? item.y + 0.95 * item.height : rect.y + rect.height + 14)
+  }
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
 }
 
 function rectOverlapsRegion(rect: Region, region: Region): boolean {
@@ -1176,7 +1318,7 @@ async function harvestRedactionNeedles(
   bytes: Uint8Array,
   rects: RedactionRect[],
   collector?: SaveDegradationCollector,
-): Promise<{ needles: RedactionNeedle[]; vacuousPages: Set<number> }> {
+): Promise<{ needles: RedactionNeedle[]; vacuousPages: Set<number>; fullNorm: string }> {
   const regionsByPage = regionsByPageOf(rects)
   const snapshot = await snapshotDocText(bytes)
 
@@ -1212,7 +1354,7 @@ async function harvestRedactionNeedles(
     if (regionsByPage.has(page) && !pagesWithHarvest.has(page)) vacuousPages.add(page)
   }
 
-  return { needles, vacuousPages }
+  return { needles, vacuousPages, fullNorm: snapshot.fullNorm }
 }
 
 // ── Permanence verification ──────────────────────────────────────

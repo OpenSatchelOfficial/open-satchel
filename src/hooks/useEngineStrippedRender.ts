@@ -14,6 +14,7 @@
 
 import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useRef, useState } from 'react'
+import { boxToPdfRect, type Box, type PageView } from '../services/pdfPageView'
 
 export interface SkipBbox {
   /** PDF-user-space (bottom-left origin) x in points. */
@@ -182,24 +183,9 @@ export function useEngineStrippedRender({
   return { pngUrl, loading, error }
 }
 
-/**
- * Convert a frontend paragraph bbox (top-left origin, PDF-point scale
- * per the pdfParagraphs.ts convention) to an engine `SkipBbox`
- * (bottom-left origin, PDF-point scale).
- *
- * The engine's `SkipBbox` matches PDF's native user-space: origin at
- * bottom-left, y increases upward. Frontend bboxes from
- * `clusterParagraphs` come with top-left origin because they're
- * derived from pdfjs's `TextContentItem` transforms after a Y-flip.
- */
-export function skipBboxFromParagraphBbox(
-  paragraphBbox: { x: number; y: number; width: number; height: number },
-  pageHeight: number,
-): SkipBbox {
-  return {
-    x: paragraphBbox.x,
-    y: pageHeight - (paragraphBbox.y + paragraphBbox.height),
-    width: paragraphBbox.width,
-    height: paragraphBbox.height,
-  }
+/** A paragraph's box as the engine's `SkipBbox`, which is measured in the
+ *  page's own coordinates. */
+export function skipBboxFromParagraphBbox(box: Box, view: PageView): SkipBbox {
+  const [left, bottom, right, top] = boxToPdfRect(box, view)
+  return { x: left, y: bottom, width: right - left, height: top - bottom }
 }

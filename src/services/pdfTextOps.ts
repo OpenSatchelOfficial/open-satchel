@@ -5,6 +5,7 @@
 // actually author.
 
 import type { PdfFormatState, PdfPageState } from '../formats/pdf'
+import { placeOfShownPage } from '../formats/pdf/shownPage'
 
 // ---------- Find / Replace across fabric text objects ----------
 
@@ -165,14 +166,17 @@ export function readPageAloud(state: PdfFormatState, pageIndex: number, opts: { 
  *  yields no text. This is what users expect from "Read Aloud" — hearing
  *  the document, not the user's overlay annotations. pdfDoc is typed
  *  loosely because pdfjs types are behind a heavy import — we access a
- *  narrow slice of the API and guard everything in try/catch. */
+ *  narrow slice of the API and guard everything in try/catch.
+ *  `shownPage` is the page number on screen, counted from 0. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function readPdfPageAloud(
   pdfDoc: any,
   state: PdfFormatState | null,
-  pageIndex: number,
+  shownPage: number,
   opts: { rate?: number; voice?: string } = {}
 ): Promise<SpeechSynthesisUtterance | null> {
+  const place = state ? placeOfShownPage(state.pages, shownPage) : shownPage
+  const pageIndex = state ? state.pages[place]?.pageIndex ?? -1 : shownPage
   let text = ''
   if (pdfDoc) {
     try {
@@ -219,7 +223,7 @@ export async function readPdfPageAloud(
   }
   if (!text && state) {
     // Fallback to fabric overlay order.
-    const u = readPageAloud(state, pageIndex, opts)
+    const u = readPageAloud(state, place, opts)
     return u
   }
   if (!text) return null

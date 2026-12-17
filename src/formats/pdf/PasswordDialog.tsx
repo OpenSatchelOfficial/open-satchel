@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
+import { legacyPasswordBytes, PasswordNotEncodableError } from '../../services/pdfPasswordBytes'
 import type { PdfFormatState } from './index'
 import { isEncrypted, removeEncryption as removeEncryptionService, type PermissionFlags } from '../../services/pdfCrypto'
 import DialogBase from '../../components/DialogBase'
@@ -146,7 +147,12 @@ export default function PasswordDialog({ tabId, onClose, onApply }: Props) {
       ? 'permissions-only'
       : 'empty'
 
-  const canApply = mode !== 'empty'
+  // Only AES-256 can use every character. The older kinds know Western ones.
+  const passwordFits =
+    algorithm === 'AES_256' ||
+    [userPassword, ownerPassword].every((p) => legacyPasswordBytes(p) !== null)
+
+  const canApply = mode !== 'empty' && passwordFits
 
   return (
     <DialogBase
@@ -291,6 +297,11 @@ export default function PasswordDialog({ tabId, onClose, onApply }: Props) {
         {mode === 'empty' &&
           'No protection set. Enter a password OR an owner password with restricted permissions.'}
       </div>
+      {!passwordFits && (
+        <div data-testid="pwd-encoding-note" role="alert" style={{ marginTop: 10, fontSize: 11.5, color: 'var(--danger)' }}>
+          {new PasswordNotEncodableError().message}
+        </div>
+      )}
       {status && (
         <div
           data-testid="pwd-status"

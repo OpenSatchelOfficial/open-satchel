@@ -3,8 +3,12 @@ import type { FormatViewerProps } from '../types'
 import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
 import type { PdfFormatState, PdfPageState } from './index'
-import { PDFDocument, degrees } from 'pdf-lib'
+import { PDFDocument } from 'pdf-lib'
+import { fileOfPages } from '../../services/copyPages'
+import { withBlankPage, withCopies } from './addPages'
+import { resolveWysiwygSecurityBytes } from '../../services/pdfSecurityFinalize'
 import { canDeletePageSelection } from './pageDeleteGuards'
+import { PAGE_CANVAS } from '../../services/pageCanvas'
 
 interface Props extends FormatViewerProps {
   onClose: () => void
@@ -18,6 +22,8 @@ export default function PdfPageManager({ tabId, onClose }: Props) {
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
   const [filter, setFilter] = useState<PageFilter>('all')
+  const [adding, setAdding] = useState(false)
+  const [problem, setProblem] = useState('')
 
   if (!state) return null
 
@@ -80,63 +86,47 @@ export default function PdfPageManager({ tabId, onClose }: Props) {
     )
   }
 
-  const handleInsertBlank = () => {
-    const insertAt = selected.size > 0 ? Math.max(...Array.from(selected)) + 1 : pages.length
-    updatePages((pages) => {
-      const newPage: PdfPageState = {
-        pageIndex: -1 - Date.now(), // Negative index means blank page
-        rotation: 0,
-        deleted: false,
-        fabricJSON: null,
-        formValues: null
+  const addPages = async (make: (state: PdfFormatState) => Promise<PdfFormatState>) => {
+    if (adding) return
+    setAdding(true)
+    setProblem('')
+    try {
+      const next = await make(state)
+      const now = useFormatStore.getState().getFormatState<PdfFormatState>(tabId)
+      if (next === state) return
+      if (now?.pdfBytes !== state.pdfBytes || now.pages !== state.pages) {
+        throw new Error('The document changed in the meantime. Please try again.')
       }
-      const updated = [...pages]
-      updated.splice(insertAt, 0, newPage)
-      return updated
-    })
-    setSelected(new Set())
+      const { pdfBytes, pageCount, pages, _pagesAdded } = next
+      useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({
+        ...prev, pdfBytes, pageCount, pages, _pagesAdded,
+      }))
+      useTabStore.getState().setTabDirty(tabId, true)
+      setSelected(new Set())
+    } catch (err) {
+      console.error('Adding a page failed:', err)
+      setProblem(`Could not add the page. ${err instanceof Error ? err.message : ''}`)
+    } finally {
+      setAdding(false)
+    }
   }
 
-  const handleDuplicate = () => {
-    if (selected.size === 0) return
-    updatePages((pages) => {
-      const result: PdfPageState[] = []
-      for (let i = 0; i < pages.length; i++) {
-        result.push(pages[i])
-        if (selected.has(i)) {
-          result.push({
-            ...pages[i],
-            fabricJSON: pages[i].fabricJSON ? JSON.parse(JSON.stringify(pages[i].fabricJSON)) : null
-          })
-        }
-      }
-      return result
-    })
-    setSelected(new Set())
-  }
+  const handleInsertBlank = () =>
+    addPages((state) => withBlankPage(state, selected.size > 0 ? Math.max(...selected) + 1 : pages.length))
+
+  const handleDuplicate = () => addPages((state) => withCopies(state, selected))
 
   const handleExtract = async () => {
     if (selected.size === 0) return
     try {
-      const source = await PDFDocument.load(state.pdfBytes)
-      const extracted = await PDFDocument.create()
-      const selectedPages = Array.from(selected).sort((a, b) => a - b)
+      // The file as it would be saved now: with the edits, the rotations and the
+      // redactions that are not saved yet, and without the deleted pages.
+      const source = await PDFDocument.load(await resolveWysiwygSecurityBytes(tabId))
+      const left = pages.map((_, i) => i).filter((i) => !pages[i].deleted)
+      const wanted = left.map((i, shown) => (selected.has(i) ? shown : -1)).filter((shown) => shown >= 0)
+      if (wanted.length === 0) return
 
-      for (const idx of selectedPages) {
-        const page = pages[idx]
-        if (page.pageIndex < 0) {
-          // Blank page
-          extracted.addPage()
-        } else {
-          const [copiedPage] = await extracted.copyPages(source, [page.pageIndex])
-          if (page.rotation !== 0) {
-            copiedPage.setRotation(degrees(page.rotation))
-          }
-          extracted.addPage(copiedPage)
-        }
-      }
-
-      const extractedBytes = await extracted.save()
+      const extractedBytes = await (await fileOfPages(source, wanted)).save()
       const path = await window.api.file.saveAs(new Uint8Array(extractedBytes))
       if (path) {
         // Saved successfully
@@ -243,10 +233,13 @@ export default function PdfPageManager({ tabId, onClose }: Props) {
             <ActionBtn label="Restore" onClick={handleRestore} />
           )}
           <div style={{ width: 1, height: 24, background: 'var(--border)' }} />
-          <ActionBtn label="Insert Blank" onClick={handleInsertBlank} />
-          <ActionBtn label="Duplicate" onClick={handleDuplicate} disabled={selected.size === 0} />
+          <ActionBtn label="Insert Blank" onClick={handleInsertBlank} disabled={adding} />
+          <ActionBtn label="Duplicate" onClick={handleDuplicate} disabled={adding || selected.size === 0} />
           <ActionBtn label="Extract as PDF" onClick={handleExtract} disabled={selected.size === 0} />
           <div style={{ flex: 1 }} />
+          {problem && (
+            <span role="alert" style={{ fontSize: 11, color: 'var(--danger)', alignSelf: 'center' }}>{problem}</span>
+          )}
           <span style={{ fontSize: 11, color: 'var(--text-muted)', alignSelf: 'center' }}>
             {pages.length} pages | {selected.size} selected
           </span>
@@ -325,7 +318,7 @@ function PageThumbnailCard({
       const viewport = pdfPage.getViewport({ scale: 0.25, rotation: effectiveRotation })
       canvas.width = viewport.width
       canvas.height = viewport.height
-      const ctx = canvas.getContext('2d')!
+      const ctx = canvas.getContext('2d', PAGE_CANVAS)!
       await pdfPage.render({ canvasContext: ctx, viewport }).promise
       pdfPage.cleanup()
       doc.destroy()

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { useUIStore } from '../../stores/uiStore'
 import FabricCanvas from '../editor/FabricCanvas'
+import { PAGE_CANVAS } from '../../services/pageCanvas'
 
 interface Props {
   pdfDoc: PDFDocumentProxy
@@ -39,7 +40,7 @@ export default function PageRenderer({ pdfDoc, pageIndex, displayIndex, rotation
 
         setDimensions({ width: displayViewport.width, height: displayViewport.height })
 
-        const ctx = canvas.getContext('2d')!
+        const ctx = canvas.getContext('2d', PAGE_CANVAS)!
         await page.render({ canvasContext: ctx, viewport }).promise
         page.cleanup()
       } catch (err) {

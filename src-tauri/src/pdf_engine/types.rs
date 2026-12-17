@@ -110,6 +110,11 @@ pub struct IncrementalPatch {
     #[serde(default, rename = "injectEmbeddedFonts")]
     pub inject_embedded_fonts: HashMap<String, EmbeddedFontPayload>,
 
+    /// Resource name and object of fonts the document already has but this
+    /// page does not list.
+    #[serde(default, rename = "sharedFonts")]
+    pub shared_fonts: HashMap<String, (u32, u16)>,
+
     /// When true, the writer wraps `overlay_stream` bytes with
     /// `/Filter /FlateDecode` and emits the compressed form. Shrinks
     /// typical overlay streams ~2× (repetitive PDF operator tokens

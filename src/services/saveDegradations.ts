@@ -276,6 +276,10 @@ const INFO_AREAS = new Set([
   'font.doc_embed_unusable',
   'font.system_match_fuzzy',
   'font.unicode_escalated',
+  // The font is the right one, with the bold or italic made from its regular
+  // letters, or with single letters it does not have taken from another font.
+  'font.style_imitated',
+  'font.letters_substituted',
   'overlay.properties_approximated',
   // Session 7 (OCR editing): the OCR edit path is overlay BY NATURE — an
   // image-only page has no extractable source text to rewrite in place,
@@ -450,8 +454,8 @@ export function humanizeDegradation(d: SaveDegradation): string {
         return (
           'Paragraph style/layout saved with fixed-box overlay because font-resource, ' +
           'alignment, or spacing changes cannot be represented as a pure in-stream ' +
-          'text rewrite. The page should match the edit preview, but search/copy ' +
-          'may differ for clipped overflow text.'
+          'text rewrite. The page should match the edit preview, but search/copy may ' +
+          'differ.'
         )
       }
       return (
@@ -497,6 +501,10 @@ export function humanizeDegradation(d: SaveDegradation): string {
       return `A system font was matched by approximate name rather than exact family (${d.detail}).`
     case 'font.unicode_escalated':
       return `Some characters are outside the standard PDF text encoding; an embedded system font was used to preserve them (${d.detail}).`
+    case 'font.style_imitated':
+      return `The bold or italic version of a font was not available, so it was made from the regular letters (${d.detail}).`
+    case 'font.letters_substituted':
+      return `A font does not have some of the letters you typed, so another font draws those (${d.detail}).`
     case 'overlay.properties_approximated':
       return `Overlay re-draw approximates some original text properties (${d.detail}).`
     case 'ocr.overlay_only':
@@ -580,12 +588,6 @@ export function humanizeDegradation(d: SaveDegradation): string {
       return `SAVE INCOMPLETE for some text edits: the whiteout fallback failed (${d.detail}).`
     case 'text.edit_dropped':
       return `A text edit could not be applied and was dropped from the saved file (${d.detail}).`
-    case 'text.clipped_to_fixed_box':
-      return (
-        'Edited text overflowed its fixed paragraph box and the overflow was clipped from ' +
-        'the saved file. Turn on "Auto layout text edits" to reflow the text instead of ' +
-        `clipping it, or make the box larger (${d.detail}).`
-      )
     case 'serializer.text_edit_dropped':
       return `A text edit could not be serialized and was dropped from the saved file (${d.detail}).`
     case 'geometry.page_height_unavailable':

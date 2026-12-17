@@ -9,6 +9,7 @@
 //! IPC boundary.
 
 use crate::error::AppError;
+use crate::pdf_engine::page_frame::{then, PageFrame};
 use crate::pdf_engine::render_page_to_png;
 use crate::Result;
 use lopdf::{Document, Object, ObjectId};
@@ -328,6 +329,14 @@ pub struct StripBbox {
     ///                      using the page's height before bounds-test.
     #[serde(default)]
     pub coord_space: Option<String>,
+    /// For "css": see `PageEdits::rotation`.
+    #[serde(default)]
+    pub rotation: Option<i32>,
+    /// Redaction boxes set this: text is cut at the box edges and only the
+    /// covered characters go (see `TextPlace`). Text edits leave it off, and
+    /// take away every object whose letters are in the box.
+    #[serde(default)]
+    pub precise: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -356,6 +365,9 @@ pub struct StripTextOutcome {
     /// page_index → count of text objects actually removed.
     pub removed_by_page: std::collections::HashMap<u16, usize>,
     pub removed_total: usize,
+    /// The removed text, as (page, text), with neighbouring pieces of one
+    /// line joined. The redaction verifier looks for these in the saved file.
+    pub removed_texts: Vec<(u16, String)>,
 }
 
 /// Counts-only variant for the path route (bytes go to disk).
@@ -377,13 +389,34 @@ fn aggregate_removed_by_page(
     by_page
 }
 
+#[derive(Debug, Serialize)]
+pub struct UnpackedForms {
+    pub bytes: Vec<u8>,
+    /// Pages whose form objects are now part of the page. 0-based.
+    pub changed: Vec<u32>,
+}
+
+/// Moves what sits in form objects into the page, so a redaction can take one
+/// word out of it. Pages where that is not certain to look the same stay put.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn pdf_unpack_page_forms(bytes: Vec<u8>, pages: Vec<u32>) -> Result<UnpackedForms> {
+    crate::pdf_engine::render_thread::submit(move || {
+        crate::pdf_engine::render::with_pdfium_pub(move |pdfium| {
+            let (bytes, changed) =
+                crate::pdf_engine::form_unpack::unpack_forms(pdfium, bytes, &pages);
+            Ok(UnpackedForms { bytes, changed })
+        })
+    })
+    .await
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn pdf_strip_text_in_bboxes(
     bytes: Vec<u8>,
     bboxes: Vec<StripBbox>,
 ) -> Result<StripTextOutcome> {
     let pages_of: Vec<u16> = bboxes.iter().map(|b| b.page_index).collect();
-    let (out, removed_per_bbox) =
+    let (out, removed_per_bbox, removed_texts) =
         crate::pdf_engine::render_thread::submit(move || strip_text_impl(bytes, bboxes)).await?;
     let removed_by_page = aggregate_removed_by_page(&pages_of, &removed_per_bbox);
     // NOTE: removed_total can exceed the count of distinct objects
@@ -395,6 +428,7 @@ pub async fn pdf_strip_text_in_bboxes(
         removed_per_bbox,
         removed_by_page,
         removed_total,
+        removed_texts,
     })
 }
 
@@ -584,7 +618,7 @@ pub async fn pdf_strip_text_in_bboxes_to_path(
     let removed_per_bbox = crate::pdf_engine::render_thread::submit(move || {
         let bytes = std::fs::read(&input_path)
             .map_err(|e| AppError::Pdf(format!("strip-text-to-path: read {input_path}: {e}")))?;
-        let (out, removed) = strip_text_impl(bytes, bboxes)?;
+        let (out, removed, _) = strip_text_impl(bytes, bboxes)?;
         std::fs::write(&output_path, &out)
             .map_err(|e| AppError::Pdf(format!("strip-text-to-path: write {output_path}: {e}")))?;
         Ok(removed)
@@ -621,11 +655,15 @@ pub async fn pdf_strip_text_in_bboxes_to_path(
 /// ignored test `pure_rust_strip_acceptance_pin` — un-ignore it when
 /// this function no longer references `pdfium_render`; it must then
 /// pass with the pdfium DLL ABSENT.
-fn strip_text_impl(bytes: Vec<u8>, bboxes: Vec<StripBbox>) -> Result<(Vec<u8>, Vec<usize>)> {
+/// What a strip gives back: the new file, the removals per box, and the text
+/// that was removed per page.
+type Stripped = (Vec<u8>, Vec<usize>, Vec<(u16, String)>);
+
+pub(crate) fn strip_text_impl(bytes: Vec<u8>, bboxes: Vec<StripBbox>) -> Result<Stripped> {
     use pdfium_render::prelude::*;
 
     if bboxes.is_empty() {
-        return Ok((bytes, Vec::new()));
+        return Ok((bytes, Vec::new(), Vec::new()));
     }
 
     // Group bboxes by page (each page loaded + mutated once), keeping
@@ -638,33 +676,49 @@ fn strip_text_impl(bytes: Vec<u8>, bboxes: Vec<StripBbox>) -> Result<(Vec<u8>, V
     }
 
     crate::pdf_engine::render::with_pdfium_pub(move |pdfium| {
+        // Precise boxes are always sent in PDF space, so they need no flip.
+        let precise: std::collections::HashMap<u16, Vec<StripBbox>> = by_page
+            .iter()
+            .filter(|(_, boxes)| boxes.iter().all(|(_, b)| b.precise))
+            .map(|(page, boxes)| (*page, boxes.iter().map(|(_, b)| b.clone()).collect()))
+            .collect();
+        // Boxes around edited text are measured on the page as it is shown.
+        let on_screen = |b: &StripBbox| b.coord_space.as_deref() == Some("css");
+        let for_edits = by_page.values().flatten().any(|(_, b)| on_screen(b));
+        let turned = |page: u16| by_page.get(&page)?.first()?.1.rotation;
+        let frames = if for_edits { page_frames(&bytes, turned) } else { Default::default() };
+        // pdfium only removes objects the page holds itself.
+        let on_pages: Vec<u32> = by_page.keys().map(|p| u32::from(*p)).collect();
+        let (bytes, _) = crate::pdf_engine::form_unpack::unpack_forms(pdfium, bytes, &on_pages);
+        let bytes = crate::pdf_engine::redact_split::split_text_at_boxes(pdfium, bytes, &precise);
+        let before = for_edits.then(|| bytes.clone());
         let document = pdfium
             .load_pdf_from_byte_vec(bytes, None)
             .map_err(|e| AppError::Pdf(format!("strip-text: load: {e}")))?;
         let pages = document.pages();
         let mut removed_per_bbox: Vec<usize> = vec![0; bbox_count];
+        let mut removed_texts: Vec<(u16, String)> = Vec::new();
         for (page_idx, page_bboxes) in by_page.iter() {
             let mut page = pages
                 .get(*page_idx)
                 .map_err(|e| AppError::Pdf(format!("strip-text: page {page_idx}: {e}")))?;
-            // Flip CSS-space bboxes to PDF-space using the page's height.
-            let page_height = page.height().value;
-            let normalized: Vec<(usize, StripBbox)> = page_bboxes
+            let height = page.height().value;
+            let frame = frames
+                .get(page_idx)
+                .copied()
+                .unwrap_or_else(|| PageFrame::plain(f64::from(height)));
+            // Each box with its number and whether it is measured on the shown
+            // page, which here has y pointing up like the page itself.
+            let targets: Vec<(usize, StripBbox, bool)> = page_bboxes
                 .iter()
                 .map(|(orig_idx, b)| {
-                    if b.coord_space.as_deref() == Some("css") {
-                        let mut nb = b.clone();
-                        // CSS y grows down from top; PDF y grows up
-                        // from bottom. Flip the box's bottom edge.
-                        nb.y = page_height - (b.y + b.height);
-                        nb.coord_space = Some("pdf".into());
-                        (*orig_idx, nb)
-                    } else {
-                        (*orig_idx, b.clone())
+                    let (mut b, shown) = (b.clone(), on_screen(b));
+                    if shown {
+                        b.y = frame.height as f32 - (b.y + b.height);
                     }
+                    (*orig_idx, b, shown)
                 })
                 .collect();
-            let plain: Vec<StripBbox> = normalized.iter().map(|(_, b)| b.clone()).collect();
             // AUTOMATIC so pdfium re-emits the content stream after
             // we drop text objects.
             page.set_content_regeneration_strategy(
@@ -674,17 +728,43 @@ fn strip_text_impl(bytes: Vec<u8>, bboxes: Vec<StripBbox>) -> Result<(Vec<u8>, V
             // Collect text objects whose bounds overlap any of the
             // page's bboxes, keeping the bounds for per-region
             // attribution after removal succeeds.
-            let mut to_remove: Vec<(PdfPageObjectIndex, PdfQuadPoints)> = Vec::new();
+            let mut to_remove: Vec<(PdfPageObjectIndex, Vec<usize>)> = Vec::new();
             {
                 let objects = page.objects();
+                // The piece before this one: its index and its baseline.
+                let mut last: Option<(PdfPageObjectIndex, f32)> = None;
                 for idx in 0..objects.len() {
                     let Ok(obj) = objects.get(idx) else { continue };
                     if obj.object_type() != PdfPageObjectType::Text {
                         continue;
                     }
                     let Ok(bounds) = obj.bounds() else { continue };
-                    if bounds_overlaps_any(&bounds, &plain) {
-                        to_remove.push((idx, bounds));
+                    let here = TextPlace::of(&obj, &bounds, None);
+                    let shown = TextPlace::of(&obj, &bounds, Some(&frame));
+                    // Attribute to every region this object overlapped.
+                    let regions: Vec<usize> = targets
+                        .iter()
+                        .filter(|(_, b, on_screen)| match on_screen {
+                            // The line above hangs into the box around a line:
+                            // only text whose letters are in it belongs to it.
+                            true => shown.is_under(b, true),
+                            false => here.is_under(b, b.precise),
+                        })
+                        .map(|(orig_idx, ..)| *orig_idx)
+                        .collect();
+                    if !regions.is_empty() {
+                        to_remove.push((idx, regions));
+                        if let Some(text) = obj.as_text_object() {
+                            let baseline = text.matrix().map_or(f32::NAN, |m| m.f());
+                            let joins = last.is_some_and(|(before, line)| {
+                                before + 1 == idx && (line - baseline).abs() < 0.5
+                            });
+                            match removed_texts.last_mut() {
+                                Some((_, run)) if joins => run.push_str(&text.text()),
+                                _ => removed_texts.push((*page_idx, text.text())),
+                            }
+                            last = Some((idx, baseline));
+                        }
                     }
                 }
             }
@@ -693,18 +773,15 @@ fn strip_text_impl(bytes: Vec<u8>, bboxes: Vec<StripBbox>) -> Result<(Vec<u8>, V
             }
             // Remove in reverse index order.
             let objects_mut = page.objects_mut();
-            for (idx, bounds) in to_remove.iter().rev() {
+            for (idx, regions) in to_remove.iter().rev() {
                 if let Ok(removed) = objects_mut.remove_object_at_index(*idx) {
                     // pdfium's FPDFPage_RemoveObject already destroyed
                     // the underlying memory — forget the wrapper to
                     // avoid double-free in Drop. Same pattern as
                     // render::remove_text_objects_in_regions.
                     std::mem::forget(removed);
-                    // Attribute to every region this object overlapped.
-                    for (orig_idx, nb) in &normalized {
-                        if bounds_overlaps_any(bounds, std::slice::from_ref(nb)) {
-                            removed_per_bbox[*orig_idx] += 1;
-                        }
+                    for orig_idx in regions {
+                        removed_per_bbox[*orig_idx] += 1;
                     }
                 }
             }
@@ -713,7 +790,10 @@ fn strip_text_impl(bytes: Vec<u8>, bboxes: Vec<StripBbox>) -> Result<(Vec<u8>, V
         document
             .save_to_writer(&mut out)
             .map_err(|e| AppError::Pdf(format!("strip-text: save: {e}")))?;
-        Ok((out, removed_per_bbox))
+        if let Some(before) = before {
+            out = crate::pdf_engine::fonts::put_fonts_back(&before, &out, &on_pages).unwrap_or(out);
+        }
+        Ok((out, removed_per_bbox, removed_texts))
     })
 }
 
@@ -769,10 +849,15 @@ fn probe_redaction_overlaps_impl(
             for idx in 0..objects.len() {
                 let Ok(obj) = objects.get(idx) else { continue };
                 let Ok(bounds) = obj.bounds() else { continue };
-                if !bounds_overlaps_any(&bounds, &normalized) {
+                let kind = obj.object_type();
+                let hit = if kind == PdfPageObjectType::Text {
+                    text_object_hit(&obj, &bounds, &normalized)
+                } else {
+                    bounds_overlaps_any(&bounds, &normalized)
+                };
+                if !hit {
                     continue;
                 }
-                let kind = obj.object_type();
                 let kind_name = format!("{kind:?}");
                 if !probe.object_types.iter().any(|s| s == &kind_name) {
                     probe.object_types.push(kind_name);
@@ -788,6 +873,101 @@ fn probe_redaction_overlaps_impl(
 
         Ok(out)
     })
+}
+
+/// How every page is shown, for the pages that can be read.
+fn page_frames(
+    bytes: &[u8],
+    turned: impl Fn(u16) -> Option<i32>,
+) -> std::collections::HashMap<u16, PageFrame> {
+    let Ok(doc) = lopdf::Document::load_mem(bytes) else {
+        return Default::default();
+    };
+    doc.get_pages()
+        .into_iter()
+        .filter_map(|(number, id)| {
+            let page = (number - 1) as u16;
+            Some((page, PageFrame::turned(&doc, id, turned(page))?))
+        })
+        .collect()
+}
+
+/// Does a box cover this text object? See [`TextPlace::is_under`].
+pub(crate) fn text_object_hit(
+    object: &pdfium_render::prelude::PdfPageObject,
+    bounds: &pdfium_render::prelude::PdfQuadPoints,
+    list: &[StripBbox],
+) -> bool {
+    let place = TextPlace::of(object, bounds, None);
+    list.iter().any(|sb| place.is_under(sb, sb.precise))
+}
+
+/// Where a text object is.
+struct TextPlace {
+    left: f32,
+    right: f32,
+    bottom: f32,
+    top: f32,
+    /// Baseline and font size, for level text with sane measurements.
+    level: Option<(f32, f32)>,
+}
+
+impl TextPlace {
+    /// On the page itself, or on the page as it is shown.
+    fn of(
+        object: &pdfium_render::prelude::PdfPageObject,
+        bounds: &pdfium_render::prelude::PdfQuadPoints,
+        shown: Option<&PageFrame>,
+    ) -> Self {
+        let turn = shown.map_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], |frame| frame.to_shown);
+        let corner = |x: f32, y: f32| {
+            let at = then([1.0, 0.0, 0.0, 1.0, f64::from(x), f64::from(y)], turn);
+            (at[4] as f32, at[5] as f32)
+        };
+        let (x0, y0) = corner(bounds.left().value, bounds.bottom().value);
+        let (x1, y1) = corner(bounds.right().value, bounds.top().value);
+        let (left, right, bottom, top) = (x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1));
+        let height = top - bottom;
+        let level = object.as_text_object().and_then(|text| {
+            let m = text.matrix().ok()?;
+            let [a, b, c, d, _, baseline] =
+                then([m.a(), m.b(), m.c(), m.d(), m.e(), m.f()].map(f64::from), turn)
+                    .map(|n| n as f32);
+            let size = text.unscaled_font_size().value * d;
+            let level = b.abs() < 1e-3 && c.abs() < 1e-3 && a > 0.0 && d > 0.0;
+            let sane = size > 0.5
+                && height <= 2.0 * size
+                && baseline > bottom - size
+                && baseline < top + size;
+            (level && sane).then_some((baseline, size))
+        });
+        TextPlace { left, right, bottom, top, level }
+    }
+
+    /// Does the box cover this text?
+    ///
+    /// Without `by_letters`, touching is enough. With it, a box that only grazes
+    /// the line above or below does not count: the box has to reach the middle of
+    /// the letters (0.1 to 0.6 of the font size above the baseline) or cover more
+    /// than a quarter of their height. What stays is text the box leaves
+    /// readable, so nothing is ever hidden without being removed. Sideways, half
+    /// a point of slack lets a box edge sit right next to a letter.
+    ///
+    /// Text that is rotated, mirrored or reports odd measurements gets no slack.
+    fn is_under(&self, sb: &StripBbox, by_letters: bool) -> bool {
+        let TextPlace { left, right, bottom, top, level } = *self;
+        let (box_bottom, box_top) = (sb.y, sb.y + sb.height);
+        let Some((baseline, size)) = level.filter(|_| by_letters) else {
+            return left < sb.x + sb.width && right > sb.x && bottom < box_top && top > box_bottom;
+        };
+        let slack = ((right - left) * 0.1).clamp(0.0, 0.5);
+        if left + slack >= sb.x + sb.width || right - slack <= sb.x {
+            return false;
+        }
+        let reaches_middle = box_bottom < baseline + 0.6 * size && box_top > baseline + 0.1 * size;
+        let covered = top.min(box_top) - bottom.max(box_bottom);
+        reaches_middle || covered > 0.25 * (top - bottom).max(0.01)
+    }
 }
 
 fn bounds_overlaps_any(b: &pdfium_render::prelude::PdfQuadPoints, list: &[StripBbox]) -> bool {
@@ -1334,11 +1514,24 @@ fn decrypt_with_lopdf(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     // load_mem succeeds even on encrypted files; content streams stay
     // ciphertext until decrypt() is called with the password.
     if doc.is_encrypted() {
-        doc.decrypt(password.as_bytes()).map_err(|e| {
-            AppError::Pdf(format!(
+        // An accented letter can be one of several bytes in these files.
+        let mut last = None;
+        for candidate in crate::commands::aes256_decrypt::legacy_password_candidates(password) {
+            let mut attempt = doc.clone();
+            match attempt.decrypt(&candidate) {
+                Ok(()) => {
+                    doc = attempt;
+                    last = None;
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        if let Some(e) = last {
+            return Err(AppError::Pdf(format!(
                 "decrypt: wrong password or unsupported algorithm: {e}"
-            ))
-        })?;
+            )));
+        }
     }
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     doc.save_to(&mut std::io::Cursor::new(&mut out))
@@ -3712,8 +3905,10 @@ mod redaction_permanence_tests {
             width: 240.0,
             height: 20.0,
             coord_space: None,
+            rotation: None,
+            precise: false,
         };
-        let (out, removed) = strip_text_impl(raw, vec![bbox]).expect("strip");
+        let (out, removed, _) = strip_text_impl(raw, vec![bbox]).expect("strip");
         assert!(
             removed.first().copied().unwrap_or(0) >= 1,
             "the overlapping text object must be attributed to region 0: {removed:?}"
@@ -3914,10 +4109,10 @@ fn hex_lower(bytes: &[u8]) -> String {
 mod core_facade_migration_tests {
     use super::*;
 
-    /// The committed real-PDF fixture (signed PDF/A-1b invoice).
+    /// A made-up invoice from scripts/gen-test-fixtures.mjs.
     fn fixture_path() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../test-files/fidelity/pdfa-1b-invoice/original.pdf")
+            .join("../test-files/fidelity/sample-invoice.pdf")
     }
 
     /// The PRE-migration pdf_verify_metadata algorithm, reproduced
@@ -3969,7 +4164,7 @@ mod core_facade_migration_tests {
         assert!(path.exists(), "fixture missing: {}", path.display());
         let path_str = path.to_string_lossy().into_owned();
 
-        // The healthy PDF/A-1b invoice must read with ZERO fallbacks
+        // The healthy invoice must read with ZERO fallbacks
         // — its XMP stream is legitimately unfiltered (PDF/A
         // requirement), which must NOT be mistaken for a degraded
         // decode (regression guard for the lopdf.xmp.raw_content

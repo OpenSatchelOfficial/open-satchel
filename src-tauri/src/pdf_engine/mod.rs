@@ -17,6 +17,11 @@
 pub mod bake;
 pub mod fonts;
 pub mod linearize;
+mod draw_fonts;
+pub mod form_unpack;
+mod line_pieces;
+pub mod page_frame;
+pub mod redact_split;
 pub mod render;
 pub mod render_cache;
 pub mod render_pool;
@@ -27,8 +32,7 @@ pub mod writer;
 
 pub use bake::bake_edit_model;
 pub use fonts::{
-    extract_font_payload_from_bytes, extract_font_payload_from_path, extract_fonts_for_page,
-    extract_fonts_from_bytes, DocFontExtraction, ExtractedFont, ExtractedFontFormat,
+    extract_fonts_for_page, extract_fonts_from_bytes, ExtractedFont, ExtractedFontFormat,
 };
 pub use render::{
     list_page_text_objects, page_count, render_page_to_png, render_page_to_png_with_skips,

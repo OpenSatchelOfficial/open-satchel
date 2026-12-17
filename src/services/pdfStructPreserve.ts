@@ -518,8 +518,10 @@ function walkStructTree(
   // The catalog's /StructTreeRoot ref points to a dict; visit its /K.
   const root = ctx.lookup(rootRef)
   if (root instanceof PDFDict) {
-    const k = root.get(PDFName.of('K'))
-    if (k) visit(k)
+    // One element, or a list of them.
+    const k = root.lookup(PDFName.of('K'))
+    if (k instanceof PDFArray) for (let i = 0; i < k.size(); i++) visit(k.get(i))
+    else visit(root.get(PDFName.of('K')))
   }
   return { roleCounts, figures }
 }
@@ -530,8 +532,7 @@ function pdfStringToText(
 ): string | undefined {
   if (!entry) return undefined
   const v = ctx.lookup(entry)
-  if (v instanceof PDFString) return v.asString()
-  if (v instanceof PDFHexString) return v.decodeText()
+  if (v instanceof PDFString || v instanceof PDFHexString) return v.decodeText()
   return undefined
 }
 

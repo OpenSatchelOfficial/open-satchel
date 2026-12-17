@@ -4,6 +4,7 @@ import { useTabStore } from '../../stores/tabStore'
 import type { PdfFormatState } from './index'
 import { cropPages } from '../../services/pdfOps'
 import { PDFDocument } from 'pdf-lib'
+import { PAGE_CANVAS } from '../../services/pageCanvas'
 
 interface Props {
   tabId: string
@@ -29,20 +30,21 @@ export default function CropPagesDialog({ tabId, onClose }: Props) {
     if (!state) return
     ;(async () => {
       const doc = await PDFDocument.load(state.pdfBytes)
-      const page = doc.getPage(0)
+      const first = state.pages.find((p) => !p.deleted && p.pageIndex >= 0)?.pageIndex ?? 0
+      const page = doc.getPage(first)
       const size = page.getSize()
       setPageSize({ width: size.width, height: size.height })
       setRect({ x: 40, y: 40, w: size.width - 80, h: size.height - 80 })
       const pdfjsLib = await import('pdfjs-dist')
       const pdfjsDoc = await pdfjsLib.getDocument({ data: state.pdfBytes.slice() }).promise
-      const pdfjsPage = await pdfjsDoc.getPage(1)
+      const pdfjsPage = await pdfjsDoc.getPage(first + 1)
       const scale = DISPLAY_W / size.width
       const viewport = pdfjsPage.getViewport({ scale })
       const canvas = canvasRef.current
       if (!canvas) return
       canvas.width = viewport.width
       canvas.height = viewport.height
-      const ctx = canvas.getContext('2d')!
+      const ctx = canvas.getContext('2d', PAGE_CANVAS)!
       await pdfjsPage.render({ canvasContext: ctx, viewport }).promise
       pdfjsPage.cleanup()
       pdfjsDoc.destroy()
@@ -96,7 +98,13 @@ export default function CropPagesDialog({ tabId, onClose }: Props) {
     setStatus('Cropping…')
     try {
       const to = rangeTo === '' ? totalPages : Math.min(Number(rangeTo), totalPages)
-      const pageIndices = Array.from({ length: Math.max(0, to - rangeFrom + 1) }, (_, i) => rangeFrom - 1 + i)
+      // The range counts the pages on screen. Deleted ones are still in the
+      // file, and moved ones sit in another place there.
+      const pageIndices = state.pages
+        .filter((p) => !p.deleted)
+        .slice(Math.max(0, rangeFrom - 1), to)
+        .map((p) => p.pageIndex)
+        .filter((i) => i >= 0)
       const bytes = await cropPages(state.pdfBytes, { x: rect.x, y: rect.y, width: rect.w, height: rect.h }, pageIndices)
       useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes }))
       useTabStore.getState().setTabDirty(tabId, true)

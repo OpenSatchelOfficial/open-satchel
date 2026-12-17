@@ -10,6 +10,7 @@
 import { useFormatStore } from '../stores/formatStore'
 import { useTabStore } from '../stores/tabStore'
 import type { PdfFormatState } from '../formats/pdf'
+import { PAGE_CANVAS } from './pageCanvas'
 
 export type OcrOutputMode = 'clipboard' | 'newtab' | 'searchable'
 export type OcrScope = 'current' | 'all'
@@ -301,7 +302,7 @@ export async function runOcr(
     const page = await doc.getPage(pageNum)
     const viewport = page.getViewport({ scale })
     let canvas = new OffscreenCanvas(Math.floor(viewport.width), Math.floor(viewport.height))
-    const ctx = canvas.getContext('2d')!
+    const ctx = canvas.getContext('2d', PAGE_CANVAS)!
     ctx.fillStyle = '#fff'
     ctx.fillRect(0, 0, canvas.width, canvas.height)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -5,7 +5,7 @@ import type {
   DrawingOptions,
   TextOptions,
   SaveNotice,
-  ConfirmDialogState,
+  ConfirmAnswer,
   AccentName,
   LayoutMode,
   DensityName,
@@ -33,8 +33,6 @@ interface UIActions {
   setSelectedStamp: (index: number) => void
   setTextStampTemplate: (template: string) => void
   setInitials: (v: string) => void
-  toggleSearch: () => void
-  setSearchVisible: (v: boolean) => void
   setTheme: (t: ThemeName) => void
   toggleTheme: () => void
   setAccent: (a: AccentName) => void
@@ -72,7 +70,6 @@ interface UIActions {
   // Default OFF preserves the compact Standard-14 output; ON trades a
   // larger file for exact installed-font fidelity. Exact-match-gated to
   // avoid borrowing a wrong face on a fuzzy name match.
-  setEmbedInstalledFonts: (v: boolean) => void
   // Optional metadata wipe on save (beside redactions). See UIState.wipeMetadataOnSave.
   setWipeMetadataOnSave: (v: boolean) => void
   toggleWipeMetadataOnSave: () => void
@@ -97,8 +94,17 @@ interface UIActions {
     cancelLabel?: string
     tone?: 'warn' | 'danger'
   }) => Promise<boolean>
+  /** Like requestConfirm, with a third button that answers 'other'. */
+  requestChoice: (opts: {
+    title: string
+    message: string
+    confirmLabel: string
+    otherLabel: string
+    cancelLabel?: string
+    tone?: 'warn' | 'danger'
+  }) => Promise<ConfirmAnswer>
   /** Resolve the pending confirm dialog (called by <ConfirmModal>). */
-  resolveConfirm: (ok: boolean) => void
+  resolveConfirm: (answer: boolean | 'other') => void
 }
 
 export type FallbackFontFamily = 'Helvetica' | 'TimesRoman' | 'Courier'
@@ -156,6 +162,30 @@ function normalizeDensity(d: DensityName | 'comfortable' | 'spacious'): DensityN
   return d
 }
 
+/** Put a question on screen and wait for the answer. */
+function openConfirm(opts: {
+  title: string
+  message: string
+  confirmLabel: string
+  otherLabel?: string
+  cancelLabel?: string
+  tone?: 'warn' | 'danger'
+}): Promise<ConfirmAnswer> {
+  // If a question is somehow already pending, cancel it first so whoever
+  // asked it doesn't wait forever.
+  useUIStore.getState().confirmDialog?.resolve('cancel')
+  return new Promise((resolve) => {
+    useUIStore.setState({
+      confirmDialog: {
+        ...opts,
+        cancelLabel: opts.cancelLabel ?? 'Cancel',
+        tone: opts.tone ?? 'warn',
+        resolve,
+      },
+    })
+  })
+}
+
 export const useUIStore = create<UIState & UIActions>((set, get) => ({
   currentPage: 0,
   zoom: 1.0,
@@ -183,7 +213,6 @@ export const useUIStore = create<UIState & UIActions>((set, get) => ({
   selectedStamp: 0,
   textStampTemplate: 'Reviewed by {user} on {date}',
   initials: 'AB',
-  searchVisible: false,
   // Redesign-v2 flips the default to light. Both themes are equally
   // polished now; light is the warm-paper aesthetic the redesign was
   // built around.
@@ -193,6 +222,7 @@ export const useUIStore = create<UIState & UIActions>((set, get) => ({
   showAnnotationGutter: false,
   commandPaletteOpen: false,
   findReplaceOpen: false,
+  findFocusRequest: 0,
   findReplaceMode: 'find',
   autoSaveEnabled: true,
   // Bumped from 30s → 2min: a 30s interval raced with multi-paragraph
@@ -213,7 +243,6 @@ export const useUIStore = create<UIState & UIActions>((set, get) => ({
   gridSize: 50,
   guides: {},
   fallbackFontFamily: 'Helvetica' as FallbackFontFamily,
-  embedInstalledFonts: false,
   wipeMetadataOnSave: false,
   legalGuaranteeRedaction: false,
   autoSaveBeforeLegalGuarantee: null,
@@ -252,8 +281,6 @@ export const useUIStore = create<UIState & UIActions>((set, get) => ({
   setSelectedStamp: (index) => set({ selectedStamp: index }),
   setTextStampTemplate: (template) => set({ textStampTemplate: template }),
   setInitials: (v) => set({ initials: v }),
-  toggleSearch: () => set((s) => ({ searchVisible: !s.searchVisible })),
-  setSearchVisible: (v) => set({ searchVisible: v }),
   setTheme: (t) =>
     set(() => {
       document.documentElement.dataset.theme = t
@@ -281,8 +308,10 @@ export const useUIStore = create<UIState & UIActions>((set, get) => ({
   setShowAnnotationGutter: (v) => set({ showAnnotationGutter: v }),
   toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
   setCommandPaletteOpen: (v) => set({ commandPaletteOpen: v }),
-  openFind: () => set({ findReplaceOpen: true, findReplaceMode: 'find' }),
-  openReplace: () => set({ findReplaceOpen: true, findReplaceMode: 'replace' }),
+  openFind: () =>
+    set((s) => ({ findReplaceOpen: true, findReplaceMode: 'find', findFocusRequest: s.findFocusRequest + 1 })),
+  openReplace: () =>
+    set((s) => ({ findReplaceOpen: true, findReplaceMode: 'replace', findFocusRequest: s.findFocusRequest + 1 })),
   closeFindReplace: () => set({ findReplaceOpen: false }),
   setAutoSaveEnabled: (v) => set({ autoSaveEnabled: v }),
   setAutoSaveInterval: (ms) => set({ autoSaveInterval: ms }),
@@ -335,7 +364,6 @@ export const useUIStore = create<UIState & UIActions>((set, get) => ({
       return { guides: next }
     }),
   setFallbackFont: (family) => set({ fallbackFontFamily: family }),
-  setEmbedInstalledFonts: (v) => set({ embedInstalledFonts: v }),
   setWipeMetadataOnSave: (v) => set({ wipeMetadataOnSave: v }),
   toggleWipeMetadataOnSave: () => set((s) => ({ wipeMetadataOnSave: !s.wipeMetadataOnSave })),
   setLegalGuaranteeRedaction: (v) =>
@@ -366,26 +394,12 @@ export const useUIStore = create<UIState & UIActions>((set, get) => ({
       return { density: norm }
     }),
   setSaveNotice: (n) => set({ saveNotice: n }),
-  requestConfirm: (opts) => {
-    // If a confirm is somehow already pending, resolve it false first so its
-    // awaiter doesn't hang.
-    const prev = get().confirmDialog
-    if (prev) prev.resolve(false)
-    return new Promise<boolean>((resolve) => {
-      const dialog: ConfirmDialogState = {
-        title: opts.title,
-        message: opts.message,
-        confirmLabel: opts.confirmLabel ?? 'Confirm',
-        cancelLabel: opts.cancelLabel ?? 'Cancel',
-        tone: opts.tone ?? 'warn',
-        resolve,
-      }
-      set({ confirmDialog: dialog })
-    })
-  },
-  resolveConfirm: (ok) => {
+  requestConfirm: async (opts) =>
+    (await openConfirm({ ...opts, confirmLabel: opts.confirmLabel ?? 'Confirm' })) === 'confirm',
+  requestChoice: openConfirm,
+  resolveConfirm: (answer) => {
     const cd = get().confirmDialog
     set({ confirmDialog: null })
-    if (cd) cd.resolve(ok)
+    cd?.resolve(answer === 'other' ? 'other' : answer ? 'confirm' : 'cancel')
   },
 }))

@@ -30,7 +30,7 @@ jobs:
             label: 'win-x64'
           - os: macos-14            # Apple Silicon (arm64)
             label: 'mac-arm64'
-          - os: macos-13            # Intel (x86_64)
+          - os: macos-15-intel      # Intel (x86_64)
             label: 'mac-x64'
           - os: ubuntu-22.04
             label: 'linux-x64'
@@ -96,5 +96,3 @@ jobs:
       - name: Cargo test (lib only — no GUI required)
         working-directory: src-tauri
         run: cargo test --lib --no-default-features
-        env:
-          PDFIUM_SKIP_INTEGRATION: '1'

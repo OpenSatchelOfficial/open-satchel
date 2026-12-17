@@ -97,6 +97,7 @@ function clamp(n: number, lo: number, hi: number): number {
 }
 
 import CropImageDialog from './CropImageDialog'
+import { PAGE_CANVAS } from '../../services/pageCanvas'
 
 export default function EditableImageLayer({
   tabId,
@@ -307,7 +308,7 @@ export default function EditableImageLayer({
           const canvas = document.createElement('canvas')
           canvas.width = Math.max(1, Math.floor(viewport.width))
           canvas.height = Math.max(1, Math.floor(viewport.height))
-          const ctx = canvas.getContext('2d')
+          const ctx = canvas.getContext('2d', PAGE_CANVAS)
           if (!ctx) return
           await page.render({ canvasContext: ctx, viewport }).promise
           if (cancelled) return
@@ -439,6 +440,7 @@ export default function EditableImageLayer({
       rect,
       pageWidth: width,
       pageHeight: height,
+      zoom: scale,
     })
     setActiveId(box.id)
   }

@@ -133,8 +133,9 @@ Comprehensive reference — everything Open Satchel does today. See
 - Long-Term Validation (LTV) — embeds OCSP + cert chain in /DSS dict
 - Certified signatures (/DocMDP L1/L2/L3)
 - Multi-signature support (incremental update per sign)
-- Verify signatures — shows crypto validity + cert trust + mod
-  status
+- Verify signatures: RSA signature check, changes to the signed part,
+  content added after signing, and certificate dates. It does not check
+  who issued a certificate.
 - Visible signature appearance _(coming — template editor)_
 
 ---

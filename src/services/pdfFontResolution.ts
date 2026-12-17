@@ -39,6 +39,8 @@ interface FontEntry {
   name: string
   family: string
   style: string
+  /** The name a PDF uses for it: "SegoeUI-Bold". */
+  psName?: string
 }
 
 export interface ResolvedFont {
@@ -159,7 +161,11 @@ export async function resolveSystemFont(
   // (covers "HelveticaNeue" vs "Helvetica Neue", "TimesNewRoman" vs
   // "Times New Roman", etc.).
   let matchKind: 'exact' | 'fuzzy' = 'exact'
-  let matches: FontEntry[] = fonts.filter((f) => norm(f.family) === target)
+  // A PDF names a font by its PostScript name, which can differ from the
+  // family it is installed as ("ArialMT").
+  const named = fonts.find((f) => f.psName && norm(f.psName) === target)
+  const installedAs = named ? norm(named.family) : target
+  let matches: FontEntry[] = fonts.filter((f) => norm(f.family) === installedAs)
   if (matches.length === 0) {
     matchKind = 'fuzzy'
     matches = fonts.filter((f) => {
@@ -182,4 +188,100 @@ export async function resolveSystemFont(
   if (!best) return null
 
   return loadBytes(best, matchKind)
+}
+
+/** The built-in family closest to a font, by the first name of its list: lists
+ *  of sans fonts end in "sans-serif", which says nothing about serifs.
+ *  Mirrors resolve_family in bake.rs. */
+export function builtInFamilyFor(family: string | undefined): 'Helvetica' | 'TimesRoman' | 'Courier' {
+  const name = primaryFamily(family ?? '').toLowerCase()
+  if (/courier|mono(?!type)|consolas|menlo|inconsolata|fixed|typewriter/.test(name)) return 'Courier'
+  if (
+    /times|serif|roman|georgia|cambria|garamond|palatino|bookman|book antiqua|baskerville|caslon|didot|minion|constantia/.test(name) &&
+    !name.includes('sans')
+  ) return 'TimesRoman'
+  return 'Helvetica'
+}
+
+/** An installed font that looks like the built-in one and has many more letters. */
+export const WIDE_FONTS = {
+  Helvetica: 'Arial',
+  TimesRoman: 'Times New Roman',
+  Courier: 'Courier New',
+} as const
+
+// ── Letters the built-in fonts have ───────────────────────────────
+
+/** The 27 Windows-1252 specials encode_winansi (bake.rs) maps into
+ *  0x80–0x9F. PINNED to the Rust table — the same list appears in
+ *  bake.rs's winansi tests. */
+const WINANSI_SPECIAL_CODEPOINTS = new Set([
+  0x20ac, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6,
+  0x2030, 0x0160, 0x2039, 0x0152, 0x017d, 0x2018, 0x2019, 0x201c,
+  0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a,
+  0x0153, 0x017e, 0x0178,
+])
+
+/** Mirrors encode_winansi's coverage (bake.rs): ASCII 0x20–0x7E,
+ *  Latin-1 0xA0–0xFF, the cp1252 specials. \n and \r never reach the
+ *  encoder (line splits). */
+export function winAnsiCoversCodepoint(cp: number): boolean {
+  if (cp === 0x0a || cp === 0x0d) return true
+  if (cp >= 0x20 && cp <= 0x7e) return true
+  if (cp >= 0xa0 && cp <= 0xff) return true
+  return WINANSI_SPECIAL_CODEPOINTS.has(cp)
+}
+
+/** Unique codepoints in `text` that the built-in fonts cannot draw. */
+export function winAnsiUncoveredCodepoints(text: string): number[] {
+  const missing = new Set<number>()
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!
+    if (!winAnsiCoversCodepoint(cp)) missing.add(cp)
+  }
+  return Array.from(missing)
+}
+
+/** Deliberate save refusal: replacement text contains characters NO
+ *  available font can draw. The alternatives were a silent character
+ *  drop (the pre-Session-1 behavior) or a three-layer crash ending in
+ *  pdf-lib's WinAnsi error. Thrown OUT of the save — refused saves
+ *  write no report (Session-3 contract), so the message itself names
+ *  the characters and paragraphs. */
+export class UnencodableReplacementError extends Error {
+  constructor(codepoints: number[], paragraphIds: string[]) {
+    const chars = codepoints
+      .slice(0, 8)
+      .map((cp) => {
+        const printable = (() => {
+          try { return String.fromCodePoint(cp) } catch { return '?' }
+        })()
+        return `U+${cp.toString(16).toUpperCase().padStart(4, '0')} (${printable})`
+      })
+      .join(', ')
+    super(
+      `save refused: replacement text contains characters no available font can draw: ${chars}` +
+        (codepoints.length > 8 ? ` (+${codepoints.length - 8} more)` : '') +
+        ` in paragraph(s) ${paragraphIds.join(', ')}. ` +
+        'Remove the characters or install a font that covers them.',
+    )
+    this.name = 'UnencodableReplacementError'
+  }
+}
+
+/** Standard 14 family detector: anything that looks Helvetica / Times /
+ *  Courier shaped. For the Session-5 alignment-routing faithfulness guard
+ *  (pdfLayoutEnrichment.ts). */
+export function isStandard14Family(family: string | undefined): boolean {
+  const s = (family ?? '').toLowerCase()
+  if (!s) return true // missing → Helvetica fallback, no embed needed
+  if (
+    s.includes('helvetica') || s.includes('arial') || s.includes('sans-serif') ||
+    s.includes('calibri') || s.includes('system-ui') || s.includes('-apple-system')
+  ) return true
+  if (s.includes('times') || s.includes('serif') || s.includes('roman') ||
+      s.includes('georgia') || s.includes('cambria')) return true
+  if (s.includes('courier') || s.includes('mono') || s.includes('consolas') ||
+      s.includes('menlo') || s.includes('inconsolata') || s.includes('fixed')) return true
+  return false
 }

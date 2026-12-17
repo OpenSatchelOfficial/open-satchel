@@ -17,7 +17,7 @@ import OcrDialog from './OcrDialog'
 import HeaderFooterDialog from './HeaderFooterDialog'
 import FontPicker from './FontPicker'
 import PageSizeDialog from './PageSizeDialog'
-import PdfAdvancedDialog from './PdfAdvancedDialog'
+import PdfAdvancedDialog, { type PdfAdvancedSection } from './PdfAdvancedDialog'
 import SnipPinDialog from './SnipPinDialog'
 import SearchAndRedactDialog from './SearchAndRedactDialog'
 import BatchDialog from './BatchDialog'
@@ -98,7 +98,7 @@ export default function PdfToolbar({ tabId }: FormatViewerProps) {
   const [showOcr, setShowOcr] = useState(false)
   const [showHeaderFooter, setShowHeaderFooter] = useState(false)
   const [showPageSize, setShowPageSize] = useState(false)
-  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [advancedSection, setAdvancedSection] = useState<PdfAdvancedSection | null>(null)
   const [showSnipPin, setShowSnipPin] = useState(false)
   const [showFindRedact, setShowFindRedact] = useState(false)
   const [showBatchPrint, setShowBatchPrint] = useState(false)
@@ -346,6 +346,7 @@ export default function PdfToolbar({ tabId }: FormatViewerProps) {
                 onClick={() => ui.setTool(ui.tool === 'edit_image' ? 'select' : 'edit_image')} />
               <RBtn text="Add Text" active={ui.tool === 'text'} onClick={() => ui.setTool('text')} />
               <div
+                data-text-style-controls
                 onPointerDownCapture={markTextToolbarInteraction}
                 onMouseDownCapture={markTextToolbarInteraction}
                 style={{ display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' }}
@@ -368,6 +369,7 @@ export default function PdfToolbar({ tabId }: FormatViewerProps) {
                   style={{ width: 20, height: 18, border: 'none', cursor: 'pointer', padding: 0 }} />
               </div>
               <div
+                data-text-style-controls
                 onPointerDownCapture={markTextToolbarInteraction}
                 onMouseDownCapture={markTextToolbarInteraction}
                 style={{ display: 'flex', alignItems: 'center', gap: 3 }}
@@ -645,7 +647,7 @@ export default function PdfToolbar({ tabId }: FormatViewerProps) {
         {ribbonTab === 'Review' && (
           <>
             <RibbonGroup label="Find">
-              <RBtn text="Search" active={ui.searchVisible} onClick={() => ui.toggleSearch()} />
+              <RBtn text="Search" active={ui.findReplaceOpen} onClick={() => (ui.findReplaceOpen ? ui.closeFindReplace() : ui.openFind())} />
               <RBtn text="Find &amp; Replace" onClick={() => useUIStore.getState().openReplace()} />
               <span style={{ fontSize: 9, color: 'var(--text-muted)' }}>Ctrl+F / Ctrl+H</span>
             </RibbonGroup>
@@ -773,7 +775,7 @@ export default function PdfToolbar({ tabId }: FormatViewerProps) {
         {ribbonTab === 'Tools' && (
           <>
             <RibbonGroup label="Advanced">
-              <RBtn text="Advanced Tools…" onClick={() => setShowAdvanced(true)} />
+              <RBtn text="Advanced Tools…" onClick={() => setAdvancedSection('metadata')} />
               <RBtn text="Properties" onClick={() => setShowMetadata(true)} />
               <RBtn text="Initial View…" onClick={() => setShowInitialView(true)}
                 title="Set how the PDF opens (first page, layout, panels)" />
@@ -783,12 +785,12 @@ export default function PdfToolbar({ tabId }: FormatViewerProps) {
                 title="Toggle visibility of PDF optional-content layers" />
             </RibbonGroup>
             <RibbonGroup label="Document">
-              <RBtn text="PDF Compressor" onClick={() => setShowAdvanced(true)} />
+              <RBtn text="PDF Compressor" onClick={() => setAdvancedSection('optimize')} />
               <RBtn text="Merge PDF" onClick={() => setShowMerge(true)} />
               <RBtn text="Split PDF" onClick={() => setShowSplit(true)} />
             </RibbonGroup>
             <RibbonGroup label="Text">
-              <RBtn text="Extract Text" onClick={() => setShowAdvanced(true)} />
+              <RBtn text="Extract Text" onClick={() => setAdvancedSection('convert')} />
               <RBtn text="Find &amp; Replace" onClick={() => useUIStore.getState().openReplace()} />
             </RibbonGroup>
             <RibbonGroup label="Capture">
@@ -870,13 +872,13 @@ export default function PdfToolbar({ tabId }: FormatViewerProps) {
               <span style={{ fontSize: 9, color: 'var(--text-muted)', lineHeight: 1.3 }}>Build + run<br/>multi-step chains</span>
             </RibbonGroup>
             <RibbonGroup label="Convert">
-              <RBtn text="PDF → Word" onClick={() => setShowAdvanced(true)} />
-              <RBtn text="PDF → PPT" onClick={() => setShowAdvanced(true)} />
-              <RBtn text="PDF → Excel" onClick={() => setShowAdvanced(true)} />
-              <RBtn text="To Image-only PDF" onClick={() => setShowAdvanced(true)} />
+              <RBtn text="PDF → Word" onClick={() => setAdvancedSection('convert')} />
+              <RBtn text="PDF → PPT" onClick={() => setAdvancedSection('convert')} />
+              <RBtn text="PDF → Excel" onClick={() => setAdvancedSection('convert')} />
+              <RBtn text="To Image-only PDF" onClick={() => setAdvancedSection('convert')} />
             </RibbonGroup>
             <RibbonGroup label="Document">
-              <RBtn text="Compress" onClick={() => setShowAdvanced(true)} />
+              <RBtn text="Compress" onClick={() => setAdvancedSection('optimize')} />
               <RBtn text="Merge PDF" onClick={() => setShowMerge(true)} />
               <RBtn text="Split PDF" onClick={() => setShowSplit(true)} />
             </RibbonGroup>
@@ -923,7 +925,13 @@ export default function PdfToolbar({ tabId }: FormatViewerProps) {
       {showOcr && <OcrDialog tabId={tabId} onClose={() => setShowOcr(false)} />}
       {showHeaderFooter && <HeaderFooterDialog tabId={tabId} onClose={() => setShowHeaderFooter(false)} />}
       {showPageSize && <PageSizeDialog tabId={tabId} onClose={() => setShowPageSize(false)} />}
-      {showAdvanced && <PdfAdvancedDialog tabId={tabId} onClose={() => setShowAdvanced(false)} />}
+      {advancedSection && (
+        <PdfAdvancedDialog
+          tabId={tabId}
+          initialSection={advancedSection}
+          onClose={() => setAdvancedSection(null)}
+        />
+      )}
       {showSnipPin && <SnipPinDialog tabId={tabId} onClose={() => setShowSnipPin(false)} />}
       {showFindRedact && <SearchAndRedactDialog tabId={tabId} onClose={() => setShowFindRedact(false)} />}
       {showBatchPrint && <BatchDialog mode="print" onClose={() => setShowBatchPrint(false)} />}

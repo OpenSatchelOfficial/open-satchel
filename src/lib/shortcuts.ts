@@ -297,6 +297,20 @@ export function findActionByBinding(b: KeyBinding, except?: ShortcutId): Shortcu
   return null
 }
 
+const FIELD_UNDO = new Set<ShortcutId>(['edit.undo', 'edit.redo', 'edit.redo-y'])
+
+/** True in a box you type in, such as Find or a form field. Undo belongs to the
+ *  box there. Paragraphs on the page are not included, they use the document's
+ *  undo. */
+function isTypingInField(): boolean {
+  const el = document.activeElement
+  if (el instanceof HTMLTextAreaElement) return true
+  return (
+    el instanceof HTMLInputElement &&
+    !['button', 'checkbox', 'color', 'file', 'image', 'radio', 'range', 'reset', 'submit'].includes(el.type)
+  )
+}
+
 export function registerGlobalShortcuts(): () => void {
   const handler = (e: KeyboardEvent) => {
     // Action-driven dispatch: walk the registry, applying user overrides.
@@ -306,6 +320,7 @@ export function registerGlobalShortcuts(): () => void {
     for (const a of ACTIONS) {
       const binding = overrides[a.id] ?? a.defaultBinding
       if (matches(e, binding)) {
+        if (FIELD_UNDO.has(a.id) && isTypingInField()) return
         const handled = a.run(e)
         if (handled !== false) {
           e.preventDefault()

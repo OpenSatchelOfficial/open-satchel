@@ -1,6 +1,5 @@
 import { useTabStore } from '../../stores/tabStore'
-import { useFormatStore } from '../../stores/formatStore'
-import { getHandler } from '../../formats/registry'
+import { closeTabById } from '../../lib/actions'
 import type { DocumentFormat } from '../../types/tabs'
 import { I, type IconName } from '../icons'
 
@@ -27,14 +26,9 @@ export default function TabBar() {
   const tabs = useTabStore((s) => s.tabs)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const setActiveTab = useTabStore((s) => s.setActiveTab)
-  const closeTab = useTabStore((s) => s.closeTab)
 
-  const handleClose = (tabId: string, format: string) => {
-    const handler = getHandler(format as DocumentFormat)
-    handler?.cleanup?.(tabId)
-    useFormatStore.getState().clearFormatState(tabId)
-    closeTab(tabId)
-  }
+  // Asks first when the tab has unsaved changes.
+  const handleClose = (tabId: string) => { void closeTabById(tabId) }
 
   return (
     <div
@@ -62,7 +56,7 @@ export default function TabBar() {
             onMouseDown={(e) => {
               if (e.button === 1) {
                 e.preventDefault()
-                handleClose(tab.id, tab.format)
+                handleClose(tab.id)
               }
             }}
             style={{
@@ -109,7 +103,7 @@ export default function TabBar() {
             <button
               onClick={(e) => {
                 e.stopPropagation()
-                handleClose(tab.id, tab.format)
+                handleClose(tab.id)
               }}
               aria-label={`Close ${tab.fileName}`}
               title="Close tab"

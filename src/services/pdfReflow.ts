@@ -31,7 +31,7 @@
 // renders within the page-1 mediabox so long as the paragraph's
 // original bbox + delta lands inside.
 
-import type { ParagraphEdit, TextAlign } from './pdfParagraphEdits'
+import type { ParagraphEdit, StyledRun, TextAlign } from './pdfParagraphEdits'
 import type { PdfLayoutRole } from './pdfLayoutIntelligence'
 
 /** Lightweight subset of a paragraph cluster — only what reflow needs. */
@@ -46,6 +46,9 @@ export interface ReflowParagraph {
   align?: TextAlign
   color?: string
   backgroundColor?: string
+  /** See ParagraphEdit. Set when the words do not all look the same. */
+  runs?: StyledRun[]
+  sourceRuns?: StyledRun[]
   layoutRole?: PdfLayoutRole
   layoutSafeForAutoReflow?: boolean
   layoutFlowId?: string
@@ -564,6 +567,7 @@ function synthesizeShiftEdit(
     align: para.align,
     color: para.color,
     backgroundColor: para.backgroundColor,
+    ...(para.sourceRuns ? { runs: para.runs, sourceRuns: para.sourceRuns } : {}),
     layoutRole: para.layoutRole,
     layoutSafeForAutoReflow: para.layoutSafeForAutoReflow,
     layoutFlowId: para.layoutFlowId,

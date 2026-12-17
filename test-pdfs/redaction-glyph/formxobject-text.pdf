@@ -1,0 +1,52 @@
+%PDF-1.5
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /XObject << /OS_FORMTEXT_SENTINEL 5 0 R >> /Font << /F1 7 0 R >> /ProcSet [/PDF /Text] >> >>
+endobj
+5 0 obj
+<< /Length 64 /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> /ProcSet [/PDF /Text] >> >>
+stream
+BT
+/F1 16 Tf
+1 0 0 1 60 694 Tm
+(FORMTEXT SSN 999-88-7777) Tj
+ET
+
+endstream
+endobj
+6 0 obj
+<< /Length 115 >>
+stream
+/OS_FORMTEXT_SENTINEL Do
+BT
+/F1 11 Tf
+1 0 0 1 60 640 Tm
+(Public body text that must remain after redaction.) Tj
+ET
+
+endstream
+endobj
+7 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000000 00000 n 
+0000000312 00000 n 
+0000000537 00000 n 
+0000000703 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+773
+%%EOF

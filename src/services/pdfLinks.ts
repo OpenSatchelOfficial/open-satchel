@@ -8,6 +8,7 @@
 //   - GoToR action: { /S /GoToR, /F "..." }  → external file (rare)
 
 import { PDFDocument, PDFName, PDFArray, PDFDict, PDFString, PDFHexString, PDFRef, PDFNumber } from 'pdf-lib'
+import { pdfPlaceName, pdfUrl } from './pdfStrings'
 
 export interface LinkAnnotation {
   pageIndex: number
@@ -118,7 +119,7 @@ export async function updateLink(
       const action = PDFDict.withContext(doc.context)
       action.set(PDFName.of('Type'), PDFName.of('Action'))
       action.set(PDFName.of('S'), PDFName.of('URI'))
-      action.set(PDFName.of('URI'), PDFString.of(patch.url))
+      action.set(PDFName.of('URI'), pdfUrl(patch.url))
       dict.set(PDFName.of('A'), action)
     }
     if (patch.destPage !== undefined) {
@@ -259,7 +260,7 @@ export async function writeNamedDestinations(
 
     legacyDict.set(PDFName.of(d.name), destArr)
 
-    namesArr.push(PDFString.of(d.name))
+    namesArr.push(pdfPlaceName(d.name))
     namesArr.push(destArr)
   }
 

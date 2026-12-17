@@ -7,6 +7,8 @@
 import { useEffect, useState } from 'react'
 import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
+import { useUIStore } from '../../stores/uiStore'
+import { shownPlaceOf } from './shownPage'
 import type { PdfFormatState } from './index'
 import { detectFieldsOnFlatPdf, type DetectedField } from '../../services/pdfFormsDetect'
 import { addFormFields } from '../../services/pdfForms'
@@ -31,10 +33,8 @@ export default function AutoDetectFieldsDialog({ tabId, onClose }: Props) {
     setDetected([])
     try {
       const visible = state.pages.filter((p) => !p.deleted)
-      // Current visible page via uiStore is a UX nicety; fall back to 0
-      // if nothing's selected.
-      const currentVisibleIdx = Math.min(visible.length - 1, Math.max(0, 0))
-      const pagesToScan = scope === 'current' ? [visible[currentVisibleIdx].pageIndex] : visible.map((p) => p.pageIndex)
+      const inView = visible[useUIStore.getState().currentPage] ?? visible[0]
+      const pagesToScan = (scope === 'current' ? [inView] : visible).map((p) => p.pageIndex).filter((index) => index >= 0)
       const all: Array<DetectedField & { accepted: boolean }> = []
       for (let i = 0; i < pagesToScan.length; i++) {
         setStatus(`Scanning page ${i + 1} of ${pagesToScan.length}…`)
@@ -139,7 +139,7 @@ export default function AutoDetectFieldsDialog({ tabId, onClose }: Props) {
                     <tr key={i} style={{ borderBottom: '1px solid var(--bg-surface)', opacity: d.accepted ? 1 : 0.4 }}>
                       <td style={td}><input type="checkbox" checked={d.accepted} onChange={() => toggle(i)} /></td>
                       <td style={td}>{d.detectedAs}</td>
-                      <td style={td}>{d.spec.page + 1}</td>
+                      <td style={td}>{state ? shownPlaceOf(state.pages, d.spec.page) + 1 : ''}</td>
                       <td style={{ ...td, textAlign: 'right' }}>{Math.round(d.spec.rect.x)}, {Math.round(d.spec.rect.y)}</td>
                       <td style={{ ...td, textAlign: 'right' }}>{Math.round(d.spec.rect.width)} × {Math.round(d.spec.rect.height)}</td>
                       <td style={{ ...td, textAlign: 'right', color: d.confidence > 0.7 ? 'var(--success)' : d.confidence > 0.4 ? 'var(--text-primary)' : 'var(--text-muted)' }}>

@@ -41,6 +41,8 @@
 
 use crate::error::AppError;
 use crate::live::{EditModel, ParagraphEdit};
+use crate::pdf_engine::line_pieces::{look_different, plan_line, write_piece, Change, Look, NewPiece};
+use crate::pdf_engine::page_frame::{then, Matrix, PageFrame};
 use crate::pdf_engine::types::WriteSummary;
 use crate::pdf_engine::writer::write_incremental_rewrite;
 use crate::Result;
@@ -55,7 +57,32 @@ use std::io::{Cursor, Read};
 /// incremental update. On failure (unmappable character, unmatchable
 /// paragraph, parse error), returns `Err` — caller falls back to the
 /// overlay bake path.
+///
+/// Text inside a form object is not in the page's own content, so a first try
+/// does not find it. The forms are then unpacked into the page and the edit is
+/// tried once more.
 pub fn rewrite_text_edits_in_place(
+    original_bytes: &[u8],
+    model: &EditModel,
+) -> Result<(Vec<u8>, WriteSummary)> {
+    rewrite_page_text(original_bytes, model).or_else(|first_error| {
+        let pages: Vec<u32> = model
+            .pages
+            .iter()
+            .filter(|(_, edits)| !edits.paragraphs.is_empty())
+            .map(|(index, _)| *index)
+            .collect();
+        let Some(unpacked) = super::form_unpack::unpack_forms_incremental(original_bytes, &pages)
+        else {
+            return Err(first_error);
+        };
+        let (out, mut summary) = rewrite_page_text(&unpacked, model)?;
+        summary.appended_bytes = out.len() - original_bytes.len();
+        Ok((out, summary))
+    })
+}
+
+fn rewrite_page_text(
     original_bytes: &[u8],
     model: &EditModel,
 ) -> Result<(Vec<u8>, WriteSummary)> {
@@ -104,7 +131,8 @@ pub fn rewrite_text_edits_in_place(
                  without CMap, or a custom /Differences-only encoding."
             )));
         }
-        let page_height = media_box_height(&doc, page_id);
+        let frame = PageFrame::turned(&doc, page_id, page_edits.rotation);
+        let page_height = frame.map(|f| f.height as f32);
         if page_height.is_none() {
             // Geometry-dependent matching (position-backed rescue,
             // bbox checks) silently degrades without the page height —
@@ -137,7 +165,10 @@ pub fn rewrite_text_edits_in_place(
             content_id: ObjectId,
             content: Content,
             modified: bool,
+            /// Transforms left by the streams before this one.
+            start: Transforms,
         }
+        let mut transforms = Transforms::on(frame);
         let mut streams: Vec<StreamState> = Vec::with_capacity(content_ids.len());
         for cid in &content_ids {
             let stream = doc
@@ -155,10 +186,28 @@ pub fn rewrite_text_edits_in_place(
             let content = Content::decode(&data).map_err(|e| {
                 AppError::Pdf(format!("true-text: decode content stream {}: {e}", cid.0))
             })?;
+            // Inline-image hazard: lopdf 0.32's content parser has no
+            // BI/ID/EI support and no end-of-input anchor, so the raw
+            // binary after `ID` stops the parse and decode returns Ok
+            // with a silently TRUNCATED op list (everything after the
+            // inline image is gone). Re-encoding such a stream would
+            // permanently destroy page content, so refuse the in-place
+            // rewrite; the caller falls back to the overlay path, which
+            // only APPENDS streams and never re-encodes the originals.
+            if ops_contain_inline_image(&content.operations) {
+                return Err(AppError::Pdf(format!(
+                    "true-text: page {page_idx} content stream {} contains an inline \
+                     image (BI/ID/EI), which cannot be re-encoded without truncating \
+                     the content after it; falling back to overlay",
+                    cid.0
+                )));
+            }
+            let next = transforms.after(&content.operations, content.operations.len());
             streams.push(StreamState {
                 content_id: *cid,
                 content,
                 modified: false,
+                start: std::mem::replace(&mut transforms, next),
             });
         }
 
@@ -171,12 +220,20 @@ pub fn rewrite_text_edits_in_place(
             // still needs try_rewrite_run so apply_rewrite_style can wrap
             // the matched Tj/TJ with temporary Tf/rg operators.
             let mut applied = false;
-            for s in streams.iter_mut() {
-                let hit = try_rewrite_run(&mut s.content.operations, edit, &fonts, page_height)?;
-                if hit {
-                    s.modified = true;
-                    applied = true;
-                    break;
+            'found: for letters in [NEAR, AROUND] {
+                for s in streams.iter_mut() {
+                    let hit = try_rewrite_run(
+                        &mut s.content.operations,
+                        edit,
+                        &fonts,
+                        Reach { page_height, letters },
+                        &s.start,
+                    )?;
+                    if hit {
+                        s.modified = true;
+                        applied = true;
+                        break 'found;
+                    }
                 }
             }
             if !applied {
@@ -188,20 +245,14 @@ pub fn rewrite_text_edits_in_place(
             }
         }
 
-        // Pass 2: sweep. Any Tj/TJ whose decoded text STILL matches an
-        // edit.original_text is an overlay-bake leftover — stale text
-        // from a previous save that fell back to overlay before the
-        // multi-run path shipped. Blank these so the next edit session's
-        // paragraph clusterer doesn't pick them up as extra runs.
-        let originals: Vec<&str> = page_edits
-            .paragraphs
-            .iter()
-            .filter(|e| e.new_text != e.original_text)
-            .map(|e| e.original_text.as_str())
-            .collect();
-        if !originals.is_empty() {
+        // Pass 2: sweep out copies of the old text that an earlier save left
+        // behind in the same place.
+        let changed: Vec<&ParagraphEdit> =
+            page_edits.paragraphs.iter().filter(|e| e.new_text != e.original_text).collect();
+        if let Some(height) = page_height.filter(|_| !changed.is_empty()) {
             for s in streams.iter_mut() {
-                if strip_stale_overlay_runs(&mut s.content.operations, &fonts, &originals) {
+                let operations = &mut s.content.operations;
+                if strip_stale_overlay_runs(operations, &fonts, &changed, height, &s.start) {
                     s.modified = true;
                 }
             }
@@ -248,17 +299,20 @@ pub fn rewrite_text_edits_in_place(
 /// Font resources on a page, keyed by the name used in content-stream
 /// `Tf` operators (e.g. `F1`, `TT0`). Value carries the reverse CMap
 /// for that font (char → CID byte sequence).
-struct FontMeta {
+pub(super) struct FontMeta {
     /// Reverse ToUnicode map: Unicode scalar → CID byte sequence.
     /// Multi-byte CIDs are stored as-is (2 bytes for CIDFontType0/2).
-    reverse_cmap: HashMap<char, Vec<u8>>,
+    pub(super) reverse_cmap: HashMap<char, Vec<u8>>,
     /// Forward map used to DECODE the original Tj operand so we can
     /// compare it to `edit.original_text`.
     forward_cmap: HashMap<Vec<u8>, String>,
     /// Byte width of one CID code. 1 for Type1/WinAnsi fonts, 2 for
     /// CID-keyed (Type0) fonts. We read this from /Encoding or from
     /// the codespace-range in the ToUnicode CMap.
-    code_width: usize,
+    pub(super) code_width: usize,
+    /// Width of each letter in thousandths of the font size. Empty when the
+    /// font does not say.
+    pub(super) widths: HashMap<char, f32>,
 }
 
 fn collect_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, FontMeta> {
@@ -281,29 +335,96 @@ fn collect_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, Font
             continue;
         };
 
-        // Preferred path: ToUnicode CMap (works for any font, including
-        // subsetted / CIDKeyed / custom encodings).
-        let meta_from_tu = try_build_from_tounicode(doc, font_dict);
-        if let Some(meta) = meta_from_tu {
-            let name_str = String::from_utf8_lossy(name).into_owned();
-            out.insert(name_str, meta);
-            continue;
-        }
-
-        // Fallback: derive a CMap from the font's /Encoding. Covers the
-        // common case of standard Type1 fonts (Helvetica, Arial, Times)
-        // using WinAnsiEncoding — the default for most Latin-text PDFs
-        // generated by Office, LibreOffice, Chrome print-to-PDF, etc.
-        // Without this fallback, true-rewrite would bail on any PDF
-        // that uses standard encodings, forcing every edit through
-        // overlay bake (which leaves the original text extractable).
-        let meta_from_enc = try_build_from_encoding(doc, font_dict);
-        if let Some(meta) = meta_from_enc {
-            let name_str = String::from_utf8_lossy(name).into_owned();
-            out.insert(name_str, meta);
+        if let Some(mut meta) = font_meta(doc, font_dict) {
+            meta.widths = super::draw_fonts::letter_widths(doc, font_dict);
+            out.insert(String::from_utf8_lossy(name).into_owned(), meta);
         }
     }
     out
+}
+
+/// Which codes stand for which letters in one font.
+///
+/// The font's own ToUnicode table comes first: it works for any font. Without
+/// one the encoding says it, which covers the standard fonts and most Latin
+/// text written by office programs.
+pub(super) fn font_meta(doc: &Document, font: &lopdf::Dictionary) -> Option<FontMeta> {
+    let mut meta =
+        try_build_from_tounicode(doc, font).or_else(|| try_build_from_encoding(doc, font))?;
+    // Most files carry only the letters they use. A letter that is not there
+    // would be saved as nothing at all.
+    if let Some(has) = embedded_letters(doc, font) {
+        let visible = |c: &char, code: &Vec<u8>| !c.is_whitespace() && has(*c, code);
+        if meta.reverse_cmap.iter().any(|(c, code)| visible(c, code)) {
+            meta.reverse_cmap.retain(|c, code| c.is_whitespace() || has(*c, code));
+        }
+    }
+    Some(meta)
+}
+
+type HasLetter = Box<dyn Fn(char, &[u8]) -> bool>;
+
+/// Asks the font file inside the PDF whether it can draw a letter. `None` when
+/// there is no such file or it cannot tell.
+fn embedded_letters(doc: &Document, font: &lopdf::Dictionary) -> Option<HasLetter> {
+    let get = |dict: &lopdf::Dictionary, key: &[u8]| {
+        doc.dereference(dict.get(key).ok()?).ok().map(|(_, object)| object.clone())
+    };
+    let inner = match get(font, b"DescendantFonts") {
+        Some(list) => {
+            let first = list.as_array().ok()?.first()?;
+            Some(doc.dereference(first).ok()?.1.as_dict().ok()?.clone())
+        }
+        None => None,
+    };
+    let descriptor = get(inner.as_ref().unwrap_or(font), b"FontDescriptor")?;
+    let descriptor = descriptor.as_dict().ok()?;
+    let file = |key: &[u8]| get(descriptor, key)?.as_stream().ok()?.decompressed_content().ok();
+
+    if let Some(bytes) = file(b"FontFile2") {
+        let by_glyph_number = match &inner {
+            Some(inner) => match get(inner, b"CIDToGIDMap") {
+                None | Some(Object::Name(_)) => true,
+                _ => return None,
+            },
+            None => false,
+        };
+        let parsed = ttf_parser::Face::parse(&bytes, 0).ok()?;
+        if !by_glyph_number && parsed.tables().cmap.is_none() {
+            return None;
+        }
+        return Some(Box::new(move |c, code| {
+            let Ok(face) = ttf_parser::Face::parse(&bytes, 0) else {
+                return true;
+            };
+            let drawn = |glyph| face.glyph_bounding_box(glyph).is_some();
+            let code = code.iter().fold(0_u32, |all, byte| all << 8 | u32::from(*byte));
+            if by_glyph_number {
+                return drawn(ttf_parser::GlyphId(code as u16));
+            }
+            let tables = face.tables().cmap.into_iter().flat_map(|cmap| cmap.subtables);
+            face.glyph_index(c).is_some_and(drawn)
+                || tables
+                    .flat_map(|table| [code, 0xf000 + code].map(|code| table.glyph_index(code)))
+                    .flatten()
+                    .any(drawn)
+        }));
+    }
+    // The other kinds name their glyphs. With a ToUnicode table the names can
+    // be anything, and the table already lists the letters that are used.
+    if inner.is_some() || font.get(b"ToUnicode").is_ok() {
+        return None;
+    }
+    let letters: std::collections::BTreeSet<char> = if let Some(bytes) = file(b"FontFile3") {
+        let table = ttf_parser::cff::Table::parse(&bytes)?;
+        (0..table.number_of_glyphs())
+            .filter_map(|glyph| glyph_name_to_char(table.glyph_name(ttf_parser::GlyphId(glyph))?.as_bytes()))
+            .collect()
+    } else {
+        let listed = get(descriptor, b"CharSet")?;
+        listed.as_str().ok()?.split(|b| *b == b'/').filter_map(glyph_name_to_char).collect()
+    };
+    Some(Box::new(move |c, _| letters.contains(&c)))
 }
 
 /// Build (forward, reverse, code_width) from the font's ToUnicode
@@ -325,6 +446,7 @@ fn try_build_from_tounicode(doc: &Document, font_dict: &lopdf::Dictionary) -> Op
         reverse_cmap: reverse,
         forward_cmap: forward,
         code_width,
+        widths: HashMap::new(),
     })
 }
 
@@ -433,6 +555,7 @@ fn try_build_from_encoding(doc: &Document, font_dict: &lopdf::Dictionary) -> Opt
         reverse_cmap: reverse,
         forward_cmap: forward,
         code_width: 1,
+        widths: HashMap::new(),
     })
 }
 
@@ -711,6 +834,22 @@ fn glyph_name_to_char(name: &[u8]) -> Option<char> {
         "zcaron" => 'ž',
         "Ydieresis" => 'Ÿ',
         "germandbls" => 'ß',
+        "quotesingle" => '\'',
+        "Euro" => '€',
+        "ff" => '\u{FB00}',
+        "ffi" => '\u{FB03}',
+        "ffl" => '\u{FB04}',
+        "exclamdown" => '¡',
+        "questiondown" => '¿',
+        "periodcentered" => '·',
+        "dotlessi" => 'ı',
+        "ordfeminine" => 'ª',
+        "ordmasculine" => 'º',
+        "Eth" => 'Ð',
+        "eth" => 'ð',
+        "Thorn" => 'Þ',
+        "thorn" => 'þ',
+        "mu" => 'µ',
         // Single-letter glyph names: capital and lowercase ASCII.
         s if s.len() == 1 => s.chars().next()?,
         _ => {
@@ -728,13 +867,37 @@ fn glyph_name_to_char(name: &[u8]) -> Option<char> {
                 "nine" => Some('9'),
                 _ => None,
             };
-            digit?
+            digit.or_else(|| accented_letter(s))?
         }
     })
 }
 
+/// "eacute" is e with an acute accent, "uni0141" is U+0141.
+fn accented_letter(name: &str) -> Option<char> {
+    const ACCENTS: [(&str, &str, &str); 12] = [
+        ("acute", "AEIOUYCLNRSZaeiouyclnrsz", "ÁÉÍÓÚÝĆĹŃŔŚŹáéíóúýćĺńŕśź"),
+        ("grave", "AEIOUaeiou", "ÀÈÌÒÙàèìòù"),
+        ("circumflex", "AEIOUaeiou", "ÂÊÎÔÛâêîôû"),
+        ("dieresis", "AEIOUYaeiouy", "ÄËÏÖÜŸäëïöüÿ"),
+        ("tilde", "ANOano", "ÃÑÕãñõ"),
+        ("ring", "AUau", "ÅŮåů"),
+        ("cedilla", "CSTcst", "ÇŞŢçşţ"),
+        ("caron", "CDENRSTZcdenrstz", "ČĎĚŇŘŠŤŽčďěňřšťž"),
+        ("ogonek", "AEIUaeiu", "ĄĘĮŲąęįų"),
+        ("macron", "AEIOUaeiou", "ĀĒĪŌŪāēīōū"),
+        ("dotaccent", "CEGIZcegz", "ĊĖĠİŻċėġż"),
+        ("hungarumlaut", "OUou", "ŐŰőű"),
+    ];
+    if let Some(hex) = name.strip_prefix("uni").filter(|hex| hex.len() == 4) {
+        return char::from_u32(u32::from_str_radix(hex, 16).ok()?);
+    }
+    let letter = name.chars().next()?;
+    let (_, plain, accented) = ACCENTS.iter().find(|(accent, ..)| &name[letter.len_utf8()..] == *accent)?;
+    accented.chars().nth(plain.chars().position(|c| c == letter)?)
+}
+
 /// Walk up the /Pages tree from `page_id` to find /Resources /Font.
-fn get_page_fonts_dict<'a>(doc: &'a Document, page_id: ObjectId) -> Option<&'a lopdf::Dictionary> {
+pub(super) fn get_page_fonts_dict<'a>(doc: &'a Document, page_id: ObjectId) -> Option<&'a lopdf::Dictionary> {
     let mut cur = page_id;
     for _ in 0..16 {
         let dict = doc.get_dictionary(cur).ok()?;
@@ -765,45 +928,6 @@ fn get_page_fonts_dict<'a>(doc: &'a Document, page_id: ObjectId) -> Option<&'a l
     None
 }
 
-fn media_box_height(doc: &Document, page_id: ObjectId) -> Option<f32> {
-    let mut cur = page_id;
-    for _ in 0..16 {
-        let dict = doc.get_dictionary(cur).ok()?;
-        if let Ok(mb) = dict.get(b"MediaBox") {
-            // Resolve indirect references at value + element level and
-            // accept Integer entries — mirrors bake.rs (Session-1 A4
-            // visual check found pdfium-regenerated bytes emit
-            // MediaBox as an indirect reference).
-            let mb = match mb {
-                Object::Reference(id) => doc.get_object(*id).unwrap_or(mb),
-                other => other,
-            };
-            if let Ok(arr) = mb.as_array() {
-                if arr.len() >= 4 {
-                    let num = |o: &Object| -> Option<f32> {
-                        let o = match o {
-                            Object::Reference(id) => doc.get_object(*id).ok()?,
-                            other => other,
-                        };
-                        match o {
-                            Object::Integer(v) => Some(*v as f32),
-                            Object::Real(v) => Some(*v),
-                            _ => None,
-                        }
-                    };
-                    let y0 = num(&arr[1])?;
-                    let y1 = num(&arr[3])?;
-                    return Some(y1 - y0);
-                }
-            }
-        }
-        match dict.get(b"Parent") {
-            Ok(Object::Reference(parent_id)) => cur = *parent_id,
-            _ => return None,
-        }
-    }
-    None
-}
 
 /// Parse a ToUnicode CMap's bfchar / bfrange mappings.
 ///
@@ -1099,6 +1223,184 @@ fn u32_to_bytes(value: u32, width: usize) -> Vec<u8> {
     out
 }
 
+const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// An offset on the page, expressed in the units `matrix` starts from.
+fn offset_before(matrix: Matrix, dx: f64, dy: f64) -> (f64, f64) {
+    let [a, b, c, d, ..] = matrix;
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1e-9 {
+        return (dx, dy);
+    }
+    ((dx * d - dy * c) / det, (dy * a - dx * b) / det)
+}
+
+/// The transforms in force while walking through content streams. Programs
+/// often set a font to size 1 and scale it with the text matrix, so sizes and
+/// offsets in a content stream are not the ones seen on the page.
+#[derive(Clone, Debug)]
+struct Transforms {
+    page: Matrix,
+    /// Start of the current line. `None` outside a text block.
+    text: Option<Matrix>,
+    leading: f64,
+    /// False after text was shown: what follows starts where that ended.
+    at_line_start: bool,
+    saved: Vec<(Matrix, f64)>,
+}
+
+impl Default for Transforms {
+    fn default() -> Self {
+        Transforms {
+            page: IDENTITY,
+            text: None,
+            leading: 0.0,
+            at_line_start: false,
+            saved: Vec::new(),
+        }
+    }
+}
+
+impl Transforms {
+    /// For a page that is shown this way. Everything that follows is then
+    /// measured on the page as the app shows it, with y pointing up.
+    fn on(frame: Option<PageFrame>) -> Self {
+        Transforms { page: frame.map_or(IDENTITY, |f| f.to_shown), ..Self::default() }
+    }
+
+    fn pass(&mut self, op: &Operation) {
+        let number = |i: usize| op.operands.get(i).and_then(object_to_f64);
+        let matrix = || -> Option<Matrix> {
+            let mut out = IDENTITY;
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = number(i)?;
+            }
+            Some(out)
+        };
+        match op.operator.as_str() {
+            "q" => self.saved.push((self.page, self.leading)),
+            "Q" => {
+                if let Some((page, leading)) = self.saved.pop() {
+                    (self.page, self.leading) = (page, leading);
+                }
+            }
+            "cm" => {
+                if let Some(m) = matrix() {
+                    self.page = then(m, self.page);
+                }
+            }
+            "BT" => (self.text, self.at_line_start) = (Some(IDENTITY), true),
+            "ET" => self.text = None,
+            "Tm" => {
+                if let Some(m) = matrix() {
+                    (self.text, self.at_line_start) = (Some(m), true);
+                }
+            }
+            "TL" => self.leading = number(0).unwrap_or(self.leading),
+            "Td" | "TD" => {
+                let (x, y) = (number(0).unwrap_or(0.0), number(1).unwrap_or(0.0));
+                if op.operator == "TD" {
+                    self.leading = -y;
+                }
+                self.next_line(x, y);
+            }
+            "T*" => self.next_line(0.0, -self.leading),
+            "'" | "\"" => {
+                self.next_line(0.0, -self.leading);
+                self.at_line_start = false;
+            }
+            "Tj" | "TJ" => self.at_line_start = false,
+            _ => {}
+        }
+    }
+
+    fn next_line(&mut self, x: f64, y: f64) {
+        self.text = Some(then([1.0, 0.0, 0.0, 1.0, x, y], self.text.unwrap_or(IDENTITY)));
+        self.at_line_start = true;
+    }
+
+    /// The transforms after the first `count` operations of a stream that
+    /// starts with `self`.
+    fn after(&self, operations: &[Operation], count: usize) -> Transforms {
+        let mut out = self.clone();
+        for op in operations.iter().take(count) {
+            out.pass(op);
+        }
+        out
+    }
+
+    fn text_to_page(&self) -> Matrix {
+        then(self.text.unwrap_or(IDENTITY), self.page)
+    }
+
+    /// Size on the page of text set at size 1.
+    fn font_scale(&self) -> f32 {
+        let [_, _, c, d, ..] = self.text_to_page();
+        let scale = c.hypot(d);
+        if scale.is_finite() && scale > 1e-6 {
+            scale as f32
+        } else {
+            1.0
+        }
+    }
+
+    /// Where the current line starts.
+    fn place(&self) -> Option<Place> {
+        self.text?;
+        let [.., x, y] = self.text_to_page();
+        Some(Place { x: x as f32, y: y as f32, exact: self.at_line_start })
+    }
+}
+
+/// Where a piece of text is on the page as it is shown, with y pointing up.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Place {
+    pub(super) x: f32,
+    y: f32,
+    /// False when it only says where the line starts, somewhere to the left.
+    pub(super) exact: bool,
+}
+
+impl Place {
+    /// How far this is from the text an edit changes, in letter heights. The
+    /// box around a line of text ends on its baseline.
+    fn distance(&self, edit: &ParagraphEdit, page_height: f32) -> f32 {
+        let source = edit.mask_bbox.as_ref().unwrap_or(&edit.bbox);
+        let outside = |at: f32, from: f32, size: f32| (from - at).max(at - from - size).max(0.0);
+        let across = if self.exact || self.x > source.x + source.width {
+            outside(self.x, source.x, source.width)
+        } else {
+            0.0
+        };
+        let down = outside(page_height - self.y, source.y, source.height);
+        across.hypot(down) / edit.font_size.max(8.0)
+    }
+}
+
+/// How far from its box the text of an edit is looked for: first where it has
+/// to be, then around it. Pages often hold the same text more than once, so
+/// text further away is another one.
+const NEAR: f32 = 0.1;
+const AROUND: f32 = 1.25;
+
+/// The part of a page where the text of an edit may be.
+#[derive(Clone, Copy)]
+struct Reach {
+    page_height: Option<f32>,
+    letters: f32,
+}
+
+impl Reach {
+    /// The distance, when it is not too far. What has no known place counts as
+    /// right there.
+    fn distance(&self, place: Option<Place>, edit: &ParagraphEdit) -> Option<f32> {
+        let (Some(place), Some(height)) = (place, self.page_height) else {
+            return Some(0.0);
+        };
+        Some(place.distance(edit, height)).filter(|d| *d <= self.letters)
+    }
+}
+
 /// Walk `operations`, matching a paragraph edit against the content
 /// stream's Tj/TJ runs. Returns `true` if a rewrite was applied.
 ///
@@ -1116,34 +1418,33 @@ fn u32_to_bytes(value: u32, width: usize) -> Vec<u8> {
 ///      paragraphs where the PDF emitted multiple Tj's on the same
 ///      line (common with letter-by-letter kerning).
 ///
-/// When the multi-run path matches, the full `edit.new_text` is placed
-/// into the FIRST matched run; subsequent runs are emptied. This
-/// coalesces the paragraph — saves lose the original kerning but the
-/// content stream carries the correct text and extraction sees it.
+/// When the multi-run path matches, each changed line is written back to the
+/// runs it came from and the other lines are left alone.
 fn try_rewrite_run(
     operations: &mut Vec<Operation>,
     edit: &ParagraphEdit,
     fonts: &HashMap<String, FontMeta>,
-    page_height: Option<f32>,
+    reach: Reach,
+    start: &Transforms,
 ) -> Result<bool> {
     // Pass 1: single-run (preserves kerning/layout where possible).
     // Returns (first_op_idx, last_op_idx) — these are the same index
     // for a vanilla single-line replacement, and span the inserted
     // (Td, Tj) pairs when new_text contains newlines (G8 splice path).
-    if let Some((first, last)) = try_rewrite_single_run(operations, edit, fonts)? {
-        let (first, last) = apply_rewrite_style(operations, first, last, edit);
-        apply_position_delta(operations, first, last, edit.position_delta.as_ref());
+    if let Some((first, last)) = try_rewrite_single_run(operations, edit, fonts, reach, start)? {
+        let (first, last) = apply_rewrite_style(operations, first, last, edit, start);
+        apply_position_delta(operations, first, last, edit.position_delta.as_ref(), start);
         return Ok(true);
     }
     // Pass 2: multi-run match.
-    if let Some((first, last)) = try_rewrite_multi_run(operations, edit, fonts)? {
-        let (first, last) = apply_rewrite_style(operations, first, last, edit);
-        apply_position_delta(operations, first, last, edit.position_delta.as_ref());
+    if let Some((first, last)) = try_rewrite_multi_run(operations, edit, fonts, reach, start)? {
+        let (first, last) = apply_rewrite_style(operations, first, last, edit, start);
+        apply_position_delta(operations, first, last, edit.position_delta.as_ref(), start);
         return Ok(true);
     }
-    if let Some((first, last)) = try_rewrite_geometric_run(operations, edit, fonts, page_height)? {
-        let (first, last) = apply_rewrite_style(operations, first, last, edit);
-        apply_position_delta(operations, first, last, edit.position_delta.as_ref());
+    if let Some((first, last)) = try_rewrite_geometric_run(operations, edit, fonts, reach, start)? {
+        let (first, last) = apply_rewrite_style(operations, first, last, edit, start);
+        apply_position_delta(operations, first, last, edit.position_delta.as_ref(), start);
         return Ok(true);
     }
     Ok(false)
@@ -1163,13 +1464,20 @@ fn apply_position_delta(
     first_op: usize,
     last_op: usize,
     delta: Option<&crate::live::model::PositionDelta>,
+    start: &Transforms,
 ) {
     let Some(delta) = delta else { return };
     if delta.dx.abs() < 0.001 && delta.dy.abs() < 0.001 {
         return;
     }
-    let dx = delta.dx as f64;
-    let dy_pdf = -(delta.dy as f64);
+    // The drag is measured on the page. Td counts in text units, and the
+    // translation of a Tm in the units of the page transform.
+    let at_first = start.after(operations, first_op);
+    let at_last = start.after(operations, last_op + 1);
+    let (dx_page, dy_page) = (delta.dx as f64, -(delta.dy as f64));
+    let (tm_dx, tm_dy) = offset_before(at_first.page, dx_page, dy_page);
+    let (dx, dy) = offset_before(at_first.text_to_page(), dx_page, dy_page);
+    let (back_dx, back_dy) = offset_before(at_last.text_to_page(), dx_page, dy_page);
 
     // 1. Shift any intermediate Tm's e,f components so an absolute
     //    reposition inside the paragraph still honors the drag offset.
@@ -1179,11 +1487,11 @@ fn apply_position_delta(
             // operands: a b c d e f → e,f are translation.
             if let Some(e_obj) = op.operands.get_mut(4) {
                 let cur = object_to_f64(e_obj).unwrap_or(0.0);
-                *e_obj = Object::Real((cur + dx) as f32);
+                *e_obj = Object::Real((cur + tm_dx) as f32);
             }
             if let Some(f_obj) = op.operands.get_mut(5) {
                 let cur = object_to_f64(f_obj).unwrap_or(0.0);
-                *f_obj = Object::Real((cur + dy_pdf) as f32);
+                *f_obj = Object::Real((cur + tm_dy) as f32);
             }
         }
     }
@@ -1192,13 +1500,13 @@ fn apply_position_delta(
     //    so the last_op index isn't shifted by the forward insertion).
     let reverse = Operation {
         operator: "Td".into(),
-        operands: vec![Object::Real((-dx) as f32), Object::Real((-dy_pdf) as f32)],
+        operands: vec![Object::Real((-back_dx) as f32), Object::Real((-back_dy) as f32)],
     };
     operations.insert(last_op + 1, reverse);
     // 3. Insert forward Td before first_op.
     let forward = Operation {
         operator: "Td".into(),
-        operands: vec![Object::Real(dx as f32), Object::Real(dy_pdf as f32)],
+        operands: vec![Object::Real(dx as f32), Object::Real(dy as f32)],
     };
     operations.insert(first_op, forward);
 }
@@ -1252,6 +1560,7 @@ fn apply_rewrite_style(
     first_op: usize,
     last_op: usize,
     edit: &ParagraphEdit,
+    start: &Transforms,
 ) -> (usize, usize) {
     let mut current_font_name: Option<String> = None;
     let mut current_font_size: Option<f32> = None;
@@ -1305,14 +1614,17 @@ fn apply_rewrite_style(
 
     if edit.font_size > 0.0 {
         if let Some(font_name) = current_font_name.as_ref() {
-            let old_size = current_font_size.unwrap_or(edit.font_size);
-            if (old_size - edit.font_size).abs() >= 0.01 {
-                let baseline_delta = edit.font_size - old_size;
+            // `edit.font_size` is the size on the page, Tf the size before scaling.
+            let scale = start.after(operations, first_op).font_scale();
+            let new_size = edit.font_size / scale;
+            let old_size = current_font_size.unwrap_or(new_size);
+            if (old_size * scale - edit.font_size).abs() >= (edit.font_size * 0.005).max(0.01) {
+                let baseline_delta = new_size - old_size;
                 before.push(Operation {
                     operator: "Tf".into(),
                     operands: vec![
                         Object::Name(font_name.as_bytes().to_vec()),
-                        Object::Real(edit.font_size),
+                        Object::Real(new_size),
                     ],
                 });
                 before.push(Operation {
@@ -1393,29 +1705,37 @@ fn object_to_f64(obj: &Object) -> Option<f64> {
     }
 }
 
-/// After a successful rewrite, scan every Tj/TJ on the page and blank
-/// the operand of any whose decoded text still matches one of the
-/// originals we just edited. Those are overlay-bake leftovers — stale
-/// copies of the original text living in an extra content stream that
-/// a prior save (before multi-run support) appended on top.
+/// After a successful rewrite, blank every other copy of the original text in
+/// the same place. Those are left over from a save that drew new text over the
+/// old (before multi-run support) and would be read as a second paragraph.
+///
+/// The same text elsewhere on the page ("Total" on every line of a table) is
+/// text of its own and stays.
 ///
 /// Returns true if the operations vector was modified.
-///
-/// Edge case: a document might legitimately contain the same string
-/// multiple times (e.g. "Total:" on a line-item table). If the user
-/// edits ONE of those paragraphs, this will also blank the other
-/// legitimate occurrences — accepted tradeoff for the overlay-cleanup
-/// win. Mitigated in practice because the clusterer passes the full
-/// original_text (full paragraph, not single words), and paragraph-
-/// level duplicates are rare.
 fn strip_stale_overlay_runs(
     operations: &mut Vec<Operation>,
     fonts: &HashMap<String, FontMeta>,
-    originals: &[&str],
+    edits: &[&ParagraphEdit],
+    page_height: f32,
+    start: &Transforms,
 ) -> bool {
     let mut modified = false;
     let mut current_font_name: Option<String> = None;
+    let mut transforms = start.clone();
     for op in operations.iter_mut() {
+        let place = transforms.place().filter(|place| place.exact);
+        transforms.pass(op);
+        let is_leftover = |decoded: &str| {
+            place.is_some_and(|place| {
+                edits.iter().any(|edit| {
+                    let source = edit.mask_bbox.as_ref().unwrap_or(&edit.bbox);
+                    text_matches_original(decoded, &edit.original_text)
+                        && place.distance(edit, page_height) <= NEAR
+                        && (place.x - source.x).abs() <= edit.font_size.max(8.0) * 0.5
+                })
+            })
+        };
         match op.operator.as_str() {
             "Tf" => {
                 if let Some(Object::Name(n)) = op.operands.first() {
@@ -1430,7 +1750,7 @@ fn strip_stale_overlay_runs(
                     continue;
                 };
                 let decoded = decode_text(&bytes, meta);
-                if originals.iter().any(|o| text_matches_original(&decoded, o)) {
+                if is_leftover(&decoded) {
                     op.operands = vec![Object::String(Vec::new(), fmt)];
                     modified = true;
                 }
@@ -1449,7 +1769,7 @@ fn strip_stale_overlay_runs(
                     }
                 }
                 let decoded = decode_text(&combined, meta);
-                if originals.iter().any(|o| text_matches_original(&decoded, o)) {
+                if is_leftover(&decoded) {
                     op.operands = vec![Object::Array(vec![Object::String(
                         Vec::new(),
                         lopdf::StringFormat::Hexadecimal,
@@ -1480,8 +1800,11 @@ fn try_rewrite_single_run(
     operations: &mut Vec<Operation>,
     edit: &ParagraphEdit,
     fonts: &HashMap<String, FontMeta>,
+    reach: Reach,
+    start: &Transforms,
 ) -> Result<Option<(usize, usize)>> {
-    // Pass 1 — scan immutably for a Tj/TJ whose decoded text matches original.
+    // Pass 1 — scan immutably for the closest Tj/TJ whose decoded text matches
+    // the original.
     // We track the most recent Tf so we can carry the font size into the
     // splice path's leading calculation. We also remember the match's
     // string format so the mutation pass preserves it.
@@ -1491,12 +1814,16 @@ fn try_rewrite_single_run(
         font_size: f32,
         is_tj: bool,
         fmt: lopdf::StringFormat,
+        distance: f32,
     }
     let matched: Option<MatchSite> = {
+        let mut transforms = start.clone();
         let mut current_font_name: Option<String> = None;
         let mut current_font_size: f32 = 10.0;
         let mut found: Option<MatchSite> = None;
         for (idx, op) in operations.iter().enumerate() {
+            let place = transforms.place();
+            transforms.pass(op);
             match op.operator.as_str() {
                 "Tf" => {
                     if let Some(Object::Name(n)) = op.operands.first() {
@@ -1516,15 +1843,21 @@ fn try_rewrite_single_run(
                         continue;
                     };
                     let decoded = decode_text(bytes, meta);
-                    if text_matches_original(&decoded, &edit.original_text) {
+                    if !text_matches_original(&decoded, &edit.original_text) {
+                        continue;
+                    }
+                    let closer = reach
+                        .distance(place, edit)
+                        .filter(|d| found.as_ref().map_or(true, |f| *d < f.distance));
+                    if let Some(distance) = closer {
                         found = Some(MatchSite {
                             idx,
                             font_name: current_font_name.clone().unwrap(),
                             font_size: current_font_size,
                             is_tj: true,
                             fmt: *fmt,
+                            distance,
                         });
-                        break;
                     }
                 }
                 "TJ" => {
@@ -1547,15 +1880,21 @@ fn try_rewrite_single_run(
                         }
                     }
                     let decoded = decode_text(&combined_bytes, meta);
-                    if text_matches_original(&decoded, &edit.original_text) {
+                    if !text_matches_original(&decoded, &edit.original_text) {
+                        continue;
+                    }
+                    let closer = reach
+                        .distance(place, edit)
+                        .filter(|d| found.as_ref().map_or(true, |f| *d < f.distance));
+                    if let Some(distance) = closer {
                         found = Some(MatchSite {
                             idx,
                             font_name: current_font_name.clone().unwrap(),
                             font_size: current_font_size,
                             is_tj: false,
                             fmt: first_fmt,
+                            distance,
                         });
-                        break;
                     }
                 }
                 _ => {}
@@ -1613,13 +1952,16 @@ fn try_rewrite_single_run(
 /// pairs after it for each subsequent line.
 ///
 /// Leading is `font_size * 1.2` (typographic baseline-to-baseline
-/// default, capped at a 8-pt floor for tiny fonts). PDF default
+/// default). PDF default
 /// leading is 0 without an explicit `TL`, so emitting `Td` with an
 /// explicit `-leading` is the only portable way to drop a line.
 ///
 /// `Td 0 -leading` resets the text-line-matrix to (line_x, prev_y -
 /// leading) — i.e. start of next line at the same x as the original
 /// run — which matches Acrobat's "press Enter" paragraph behavior.
+///
+/// A last `Td` goes back up to the first line, so that text placed relative
+/// to it does not move.
 ///
 /// Returns the (first_op_idx, last_op_idx) span of the rewritten +
 /// inserted ops so apply_position_delta can bracket the whole thing.
@@ -1634,15 +1976,17 @@ fn splice_multiline_replacement(
     let lines: Vec<&str> = new_text.split('\n').collect();
     debug_assert!(lines.len() > 1, "splice called with <2 lines");
     // Standard typographic leading. 1.2× is the default browsers and
-    // most word processors use; capped at 8pt floor so tiny fonts
-    // don't collapse lines on top of each other.
-    let leading = ((font_size as f64) * 1.2).max(8.0);
+    // most word processors use. Many PDFs set the font to size 1 and scale
+    // it with the text matrix, and this distance is scaled with it, so it
+    // must follow the font size with no minimum.
+    let leading = (font_size as f64) * 1.2;
 
     // Replace the matched op's operand with first-line bytes. If
     // the original op was TJ, simplify to plain Tj — the original
     // kerning array would no longer match the new text anyway, and
     // a single Tj is the canonical shape for a fresh single-line run.
     let first_bytes = encode_text(lines[0], meta)?;
+    forget_actual_text(operations, &[matched_idx]);
     let matched = &mut operations[matched_idx];
     if is_tj {
         let fmt = match matched.operands.first() {
@@ -1672,6 +2016,16 @@ fn splice_multiline_replacement(
         });
     }
 
+    // Text after the paragraph can be placed relative to its first line, so go
+    // back there.
+    inserts.push(Operation {
+        operator: "Td".into(),
+        operands: vec![
+            Object::Real(0.0),
+            Object::Real((leading * (lines.len() - 1) as f64) as f32),
+        ],
+    });
+
     let last_idx = matched_idx + inserts.len();
     operations.splice((matched_idx + 1)..(matched_idx + 1), inserts);
     Ok((matched_idx, last_idx))
@@ -1680,34 +2034,82 @@ fn splice_multiline_replacement(
 /// Collect ordered (op_idx, font_name, is_tj, decoded_text) for every
 /// text-show op in the content stream, so the multi-run matcher can
 /// walk slices.
-struct RunInfo {
-    op_idx: usize,
-    font_name: String,
-    font_size: f32,
+pub(super) struct RunInfo {
+    pub(super) op_idx: usize,
+    pub(super) font_name: String,
+    pub(super) font_size: f32,
     is_tj: bool, // true = Tj, false = TJ
-    decoded: String,
-    x: Option<f32>,
-    y: Option<f32>,
+    pub(super) decoded: String,
+    pub(super) place: Option<Place>,
+    pub(super) setting: Setting,
 }
 
-fn collect_runs(operations: &[Operation], fonts: &HashMap<String, FontMeta>) -> Vec<RunInfo> {
+/// How text is spaced, scaled and colored where it is shown.
+#[derive(Clone, Debug)]
+pub(super) struct Setting {
+    pub(super) char_space: f32,
+    pub(super) word_space: f32,
+    /// Horizontal scaling, 1 for none.
+    pub(super) stretch: f32,
+    /// Size on the page of one unit along the line.
+    pub(super) scale: f32,
+    /// The line runs from left to right on the page as it is shown.
+    pub(super) upright: bool,
+    pub(super) fill: String,
+}
+
+impl Default for Setting {
+    fn default() -> Self {
+        Setting {
+            char_space: 0.0,
+            word_space: 0.0,
+            stretch: 1.0,
+            scale: 1.0,
+            upright: true,
+            fill: String::new(),
+        }
+    }
+}
+
+impl Setting {
+    fn pass(&mut self, op: &Operation) {
+        let number = op.operands.first().and_then(object_to_f64).map(|n| n as f32);
+        match op.operator.as_str() {
+            "Tc" => self.char_space = number.unwrap_or(0.0),
+            "Tw" => self.word_space = number.unwrap_or(0.0),
+            "Tz" => self.stretch = number.unwrap_or(100.0) / 100.0,
+            "g" | "rg" | "k" | "cs" | "sc" | "scn" => {
+                self.fill = format!("{} {:?}", op.operator, op.operands);
+            }
+            _ => {}
+        }
+    }
+
+    fn at(&self, transforms: &Transforms) -> Setting {
+        let [a, b, _, d, ..] = transforms.text_to_page();
+        let upright = a > 1e-6 && b.abs() < a * 1e-3 && d > 0.0;
+        Setting { scale: a as f32, upright, ..self.clone() }
+    }
+}
+
+fn collect_runs(
+    operations: &[Operation],
+    fonts: &HashMap<String, FontMeta>,
+    start: &Transforms,
+) -> Vec<RunInfo> {
     let mut out = Vec::new();
     let mut current_font_name: Option<String> = None;
     let mut current_font_size: f32 = 10.0;
-    let mut text_x: Option<f32> = None;
-    let mut text_y: Option<f32> = None;
-    let mut leading: f32 = 0.0;
+    let mut transforms = start.clone();
+    let mut setting = Setting::default();
+    let mut saved: Vec<Setting> = Vec::new();
     for (idx, op) in operations.iter().enumerate() {
+        let place = transforms.place();
+        transforms.pass(op);
+        setting.pass(op);
         match op.operator.as_str() {
-            "BT" => {
-                text_x = Some(0.0);
-                text_y = Some(0.0);
-                leading = 0.0;
-            }
-            "ET" => {
-                text_x = None;
-                text_y = None;
-            }
+            "q" => saved.push(setting.clone()),
+            "Q" => setting = saved.pop().unwrap_or(setting),
             "Tf" => {
                 if let Some(Object::Name(n)) = op.operands.first() {
                     current_font_name = Some(String::from_utf8_lossy(n).into_owned());
@@ -1717,31 +2119,6 @@ fn collect_runs(operations: &[Operation], fonts: &HashMap<String, FontMeta>) -> 
                         current_font_size = size as f32;
                     }
                 }
-            }
-            "TL" => {
-                if let Some(v) = op.operands.first().and_then(object_to_f64) {
-                    leading = v as f32;
-                }
-            }
-            "Tm" => {
-                if op.operands.len() >= 6 {
-                    text_x = op.operands.get(4).and_then(object_to_f64).map(|v| v as f32);
-                    text_y = op.operands.get(5).and_then(object_to_f64).map(|v| v as f32);
-                }
-            }
-            "Td" | "TD" => {
-                if op.operator == "TD" {
-                    if let Some(ty) = op.operands.get(1).and_then(object_to_f64) {
-                        leading = -(ty as f32);
-                    }
-                }
-                let tx = op.operands.first().and_then(object_to_f64).unwrap_or(0.0) as f32;
-                let ty = op.operands.get(1).and_then(object_to_f64).unwrap_or(0.0) as f32;
-                text_x = Some(text_x.unwrap_or(0.0) + tx);
-                text_y = Some(text_y.unwrap_or(0.0) + ty);
-            }
-            "T*" => {
-                text_y = Some(text_y.unwrap_or(0.0) - leading);
             }
             "Tj" => {
                 let Some(fname) = current_font_name.as_deref() else {
@@ -1758,8 +2135,8 @@ fn collect_runs(operations: &[Operation], fonts: &HashMap<String, FontMeta>) -> 
                         font_size: current_font_size,
                         is_tj: true,
                         decoded,
-                        x: text_x,
-                        y: text_y,
+                        place,
+                        setting: setting.at(&transforms),
                     });
                 }
             }
@@ -1784,8 +2161,8 @@ fn collect_runs(operations: &[Operation], fonts: &HashMap<String, FontMeta>) -> 
                         font_size: current_font_size,
                         is_tj: false,
                         decoded,
-                        x: text_x,
-                        y: text_y,
+                        place,
+                        setting: setting.at(&transforms),
                     });
                 }
             }
@@ -1802,20 +2179,16 @@ fn try_rewrite_multi_run(
     operations: &mut Vec<Operation>,
     edit: &ParagraphEdit,
     fonts: &HashMap<String, FontMeta>,
+    reach: Reach,
+    start: &Transforms,
 ) -> Result<Option<(usize, usize)>> {
-    let runs = collect_runs(operations, fonts);
+    let runs = collect_runs(operations, fonts, start);
     if runs.len() < 2 {
         return Ok(None);
     }
-    // Separator candidates between runs, by frequency in real PDFs:
-    //   "\n"  — frontend clusters multi-line paragraphs with \n
-    //   " "   — multi-Tj on the same line (rare but seen)
-    //   ""    — letter-by-letter kerning (old PDF generators)
-    //
-    // Each Tj/TJ carries ONE line of glyphs — PDF text ops have no
-    // newline concept (line breaks happen via Td/Tm between runs).
-    // So for sep='\n' we must split new_text back into N parts; we
-    // can't pack a '\n' into a single Tj.
+    // The app joins the lines of a paragraph with "\n". In the file they are
+    // separate runs, and a line can itself be written in several runs, with
+    // or without spaces between them.
     let original_match_len = extracted_text_match_key(&edit.original_text).len();
 
     // The window scan is O(start × end). Without an outer-loop length
@@ -1826,13 +2199,16 @@ fn try_rewrite_multi_run(
     //      once even the tightest join (no separator) overshoots the
     //      original, no larger window can match — break the END loop.
     //   2. We maintain the two candidate joins incrementally instead of
-    //      re-joining the whole window each step. The "\n", " ", and ""
-    //      separators only produce two DISTINCT match keys (whitespace
-    //      collapses, so "\n" and " " normalize identically), so we test
-    //      the space-joined and no-sep variants and reuse "\n" as the
-    //      applied separator — its frequency-order precedence over " "
-    //      is preserved exactly.
+    //      re-joining the whole window each step. Whitespace collapses in
+    //      the match key, so one join with spaces and one without are enough.
+    let mut closest: Option<(f32, std::ops::RangeInclusive<usize>)> = None;
     for start in 0..runs.len() {
+        let distance = reach
+            .distance(runs[start].place, edit)
+            .filter(|d| closest.as_ref().map_or(true, |(best, _)| d < best));
+        let Some(distance) = distance else {
+            continue;
+        };
         // Rolling joins for this start anchor, grown one run at a time.
         let mut concat_nosep = String::new();
         let mut concat_spaced = String::new();
@@ -1848,41 +2224,37 @@ fn try_rewrite_multi_run(
             if extracted_text_match_key(&concat_nosep).len() > original_match_len + 2 {
                 break;
             }
-            // ("\n", spaced key) then ("", no-sep key). " " is omitted
-            // because it match-keys identically to "\n" and "\n" already
-            // takes precedence in the original SEPS ordering.
-            for (sep, combined) in [("\n", &concat_spaced), ("", &concat_nosep)] {
-                if text_matches_original(combined, &edit.original_text) {
-                    let first_idx = runs[start].op_idx;
-                    let last_idx = runs[end].op_idx;
-                    let applied = apply_multi_run_rewrite(
-                        operations,
-                        &runs[start..=end],
-                        &edit.new_text,
-                        sep,
-                        fonts,
-                    )?;
-                    return Ok(if applied {
-                        Some((first_idx, last_idx))
-                    } else {
-                        None
-                    });
-                }
+            if text_matches_original(&concat_spaced, &edit.original_text)
+                || text_matches_original(&concat_nosep, &edit.original_text)
+            {
+                closest = Some((distance, start..=end));
+                break;
             }
         }
     }
-    Ok(None)
+    let Some((_, found)) = closest else {
+        return Ok(None);
+    };
+    let first_idx = runs[*found.start()].op_idx;
+    let last_idx = apply_multi_run_rewrite(
+        operations,
+        &runs[found],
+        edit,
+        fonts,
+    )?;
+    Ok(last_idx.map(|last_idx| (first_idx, last_idx)))
 }
 
 fn try_rewrite_geometric_run(
     operations: &mut Vec<Operation>,
     edit: &ParagraphEdit,
     fonts: &HashMap<String, FontMeta>,
-    page_height: Option<f32>,
+    reach: Reach,
+    start: &Transforms,
 ) -> Result<Option<(usize, usize)>> {
-    let Some(page_height) = page_height else {
+    if reach.page_height.is_none() {
         return Ok(None);
-    };
+    }
     if extracted_text_match_key(&edit.original_text)
         .chars()
         .count()
@@ -1890,11 +2262,11 @@ fn try_rewrite_geometric_run(
     {
         return Ok(None);
     }
-    let runs = collect_runs(operations, fonts);
+    let runs = collect_runs(operations, fonts, start);
     let mut candidates: Vec<(usize, f32)> = Vec::new();
 
     for (idx, run) in runs.iter().enumerate() {
-        if !run_position_overlaps_edit(run, edit, page_height) {
+        if run.place.is_none() || reach.distance(run.place, edit).is_none() {
             continue;
         }
         let score = geometric_text_score(&run.decoded, &edit.original_text);
@@ -1933,22 +2305,9 @@ fn try_rewrite_geometric_run(
     }
 
     let new_bytes = encode_text(&edit.new_text, meta)?;
+    forget_actual_text(operations, &[run.op_idx]);
     replace_text_operand(&mut operations[run.op_idx], run.is_tj, new_bytes);
     Ok(Some((run.op_idx, run.op_idx)))
-}
-
-fn run_position_overlaps_edit(run: &RunInfo, edit: &ParagraphEdit, page_height: f32) -> bool {
-    let (Some(x), Some(y)) = (run.x, run.y) else {
-        return false;
-    };
-    let bbox = edit.mask_bbox.as_ref().unwrap_or(&edit.bbox);
-    let pad_x = edit.font_size.max(run.font_size).max(8.0) * 0.75;
-    let pad_y = edit.font_size.max(run.font_size).max(8.0) * 1.25;
-    let x_min = bbox.x - pad_x;
-    let x_max = bbox.x + bbox.width + pad_x;
-    let y_min = page_height - (bbox.y + bbox.height) - pad_y;
-    let y_max = page_height - bbox.y + pad_y;
-    x >= x_min && x <= x_max && y >= y_min && y <= y_max
 }
 
 fn geometric_text_score(decoded: &str, original: &str) -> f32 {
@@ -1974,97 +2333,234 @@ fn geometric_text_score(decoded: &str, original: &str) -> f32 {
     sim
 }
 
-/// Fan `new_text` across the matched run slice using the same separator
-/// that matched the original. Two modes:
+/// The runs that make up each line of the original text. Programs often write
+/// a line in several pieces. None when the pieces and the lines do not add up.
+fn runs_per_line(runs: &[RunInfo], original_text: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let letters = |text: &str| -> String {
+        extracted_text_match_key(text)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let mut out = Vec::new();
+    let mut next = 0;
+    for line in original_text.split('\n') {
+        let wanted = letters(line);
+        let first = next;
+        let mut found = String::new();
+        while found != wanted {
+            let run = runs.get(next)?;
+            found.push_str(&letters(&run.decoded));
+            if !wanted.starts_with(&found) {
+                return None;
+            }
+            next += 1;
+        }
+        while runs.get(next).is_some_and(|run| letters(&run.decoded).is_empty()) {
+            next += 1;
+        }
+        out.push(first..next);
+    }
+    (next == runs.len()).then_some(out)
+}
+
+/// `text` without `piece` in front of it.
+fn strip_piece<'a>(text: &'a str, piece: &str) -> Option<&'a str> {
+    text.strip_prefix(piece).or_else(|| {
+        // The app gets ligatures spelled out, the font can have them as one.
+        let mut spelled = String::new();
+        for c in piece.chars() {
+            match ligature_expansion(c) {
+                Some(letters) => spelled.push_str(letters),
+                None => spelled.push(c),
+            }
+        }
+        text.strip_prefix(spelled.as_str())
+    })
+}
+
+/// Where a changed line starts to differ from its pieces, and the text that
+/// goes there. The pieces before it keep their place, spacing and font.
+fn first_changed_piece<'a>(pieces: &[RunInfo], old: &str, new: &'a str) -> (usize, &'a str) {
+    let spaced = |text: &str| text.starts_with(char::is_whitespace);
+    let (mut old, mut new) = (old, new);
+    let mut index = 0;
+    while index + 1 < pieces.len() {
+        let piece = pieces[index].decoded.as_str();
+        let (Some(old_rest), Some(new_rest)) = (strip_piece(old, piece), strip_piece(new, piece))
+        else {
+            break;
+        };
+        if piece.is_empty() || new_rest.trim().is_empty() || spaced(old_rest) != spaced(new_rest) {
+            break;
+        }
+        // A space that is only a gap between two pieces is in neither of them.
+        let gap = spaced(old_rest) && !spaced(&pieces[index + 1].decoded);
+        old = if gap { old_rest.trim_start() } else { old_rest };
+        new = if gap { new_rest.trim_start() } else { new_rest };
+        index += 1;
+    }
+    (index, new)
+}
+
+/// How every letter of a paragraph looks, for each of its lines. Without runs, all
+/// of the text looks the same.
+fn looks_per_line(
+    edit: &ParagraphEdit,
+    runs: &[crate::live::StyledRun],
+    text: &str,
+) -> Vec<Vec<Look>> {
+    let whole = [crate::live::StyledRun { text: text.to_string(), ..Default::default() }];
+    let mut lines = vec![Vec::new()];
+    for run in if runs.is_empty() { &whole[..] } else { runs } {
+        let look: Look = (
+            run.bold.unwrap_or(edit.bold),
+            run.italic.unwrap_or(edit.italic),
+            run.underline.unwrap_or(edit.underline),
+            run.strikethrough.unwrap_or(edit.strikethrough),
+            run.color.as_ref().or(edit.color.as_ref()).map(|c| c.to_lowercase()).unwrap_or_default(),
+            (run.font_size.unwrap_or(edit.font_size) * 100.0).round() as i64,
+        );
+        for c in run.text.chars() {
+            match c {
+                '\n' => lines.push(Vec::new()),
+                _ => lines.last_mut().expect("starts with one").push(look.clone()),
+            }
+        }
+    }
+    lines
+}
+
+/// Write the new text into the runs of a paragraph, line by line. Lines that did
+/// not change are left alone. When there are more lines than before, the extra
+/// ones go below the last line, but only if the lines before it are unchanged.
 ///
-///   - **sep == "\n"**: split `new_text` into N parts; N must equal
-///     the slice length so each Tj gets one line. This preserves line
-///     structure. If the user added/removed `\n`s so counts differ,
-///     fall back to putting everything in the LAST slot (best heuristic
-///     for Western-edit behavior: edits append to the last line) — but
-///     only if all prior runs' original text is still a prefix of the
-///     new text. Otherwise error out and let overlay take it.
-///
-///   - **sep == " " or ""**: collapse into a single Tj — the paragraph
-///     reflows on render, but within-line text has no notion of line
-///     breaks anyway. Put the full new_text into the first run, empty
-///     the rest.
+/// Returns the index of the last operation that now belongs to the paragraph,
+/// or None when nothing was changed and the caller has to use the overlay.
 fn apply_multi_run_rewrite(
     operations: &mut Vec<Operation>,
     runs: &[RunInfo],
-    new_text: &str,
-    sep: &str,
+    edit: &ParagraphEdit,
     fonts: &HashMap<String, FontMeta>,
-) -> Result<bool> {
-    if sep == "\n" {
-        // Newline-separated (multi-line paragraph). Split new_text.
-        let new_parts: Vec<&str> = new_text.split('\n').collect();
-        if new_parts.len() == runs.len() {
-            // Happy path: same line count. One part per run.
-            for (i, run) in runs.iter().enumerate() {
-                let meta = fonts.get(&run.font_name).ok_or_else(|| {
-                    AppError::Pdf(format!(
-                        "true-text: font '{}' vanished between collect+rewrite",
-                        run.font_name
-                    ))
-                })?;
-                let bytes = encode_text(new_parts[i], meta)?;
-                replace_text_operand(&mut operations[run.op_idx], run.is_tj, bytes);
-            }
-            return Ok(true);
+) -> Result<Option<usize>> {
+    let (original_text, new_text) = (edit.original_text.as_str(), edit.new_text.as_str());
+    let Some(lines) = runs_per_line(runs, original_text) else {
+        return Ok(None);
+    };
+    let old_lines: Vec<&str> = original_text.split('\n').collect();
+    let new_lines: Vec<&str> = new_text.split('\n').collect();
+    let last_line = lines.len() - 1;
+    let has_extra_lines = new_lines.len() > lines.len();
+    if has_extra_lines && (old_lines[..last_line] != new_lines[..last_line] || lines[last_line].is_empty()) {
+        return Ok(None);
+    }
+    let new_line = |i: usize| new_lines.get(i).copied().unwrap_or("");
+    if (0..lines.len()).any(|i| lines[i].is_empty() && !new_line(i).trim().is_empty()) {
+        return Ok(None);
+    }
+    let font_of = |run: &RunInfo| {
+        fonts.get(&run.font_name).ok_or_else(|| {
+            AppError::Pdf(format!(
+                "true-text: font '{}' vanished between collect+rewrite",
+                run.font_name
+            ))
+        })
+    };
+
+    // Lines with a word that looks different are worked out first. When the app
+    // knows how the words look, the overlay can draw what does not work here.
+    let has_looks = !edit.runs.is_empty() || !edit.source_runs.is_empty();
+    let old_looks = looks_per_line(edit, &edit.source_runs, original_text);
+    let new_looks = looks_per_line(edit, &edit.runs, new_text);
+    let mut planned: HashMap<usize, Vec<NewPiece>> = HashMap::new();
+    for (i, range) in lines.iter().enumerate() {
+        let pieces = &runs[range.clone()];
+        let splices = has_extra_lines && i == last_line;
+        if (!splices && old_lines[i] == new_line(i)) || !look_different(pieces) {
+            continue;
         }
-        // Line count changed. Only safe re-fan if all prior lines
-        // are unchanged and the change is confined to the LAST line
-        // (typical for append-style edits). Otherwise give up.
-        if new_parts.len() > runs.len() {
-            let unchanged_prefix = new_parts.len() == runs.len() + (new_parts.len() - runs.len())
-                && (0..runs.len() - 1).all(|i| new_parts[i] == runs[i].decoded);
-            if !unchanged_prefix {
-                return Ok(false); // caller falls back to overlay
-            }
-            // Put the excess lines in the final Tj as a single string —
-            // loses the paragraph-internal line break but preserves content.
-            for (i, run) in runs.iter().enumerate() {
-                let meta = fonts.get(&run.font_name).ok_or_else(|| {
-                    AppError::Pdf(format!("true-text: font '{}' vanished", run.font_name))
-                })?;
-                let content = if i < runs.len() - 1 {
-                    new_parts[i].to_string()
-                } else {
-                    new_parts[i..].join(" ") // collapse trailing extras
-                };
-                let bytes = encode_text(&content, meta)?;
-                replace_text_operand(&mut operations[run.op_idx], run.is_tj, bytes);
-            }
-            return Ok(true);
+        let of_line = |looks: &'_ [Vec<Look>]| looks.get(i).cloned().unwrap_or_default();
+        let (old_looks, new_looks) = (of_line(&old_looks), of_line(&new_looks));
+        let looks = has_looks.then_some((old_looks.as_slice(), new_looks.as_slice()));
+        let change = Change { old: old_lines[i], new: new_line(i), looks };
+        let plan = match splices {
+            true => None,
+            false => plan_line(operations, pieces, &change, fonts)?,
+        };
+        match plan {
+            Some(plan) => drop(planned.insert(i, plan)),
+            None if has_looks => return Ok(None),
+            None => {}
         }
-        // Fewer lines than originally. Typical when user deletes a
-        // newline. Pack remaining parts into leading runs; empty trailing.
-        for (i, run) in runs.iter().enumerate() {
-            let meta = fonts.get(&run.font_name).ok_or_else(|| {
-                AppError::Pdf(format!("true-text: font '{}' vanished", run.font_name))
-            })?;
-            let content = new_parts.get(i).copied().unwrap_or("");
-            let bytes = encode_text(content, meta)?;
-            replace_text_operand(&mut operations[run.op_idx], run.is_tj, bytes);
-        }
-        return Ok(true);
     }
 
-    // Non-newline separator: collapse into first run, empty the rest.
-    let first_meta = fonts.get(&runs[0].font_name).ok_or_else(|| {
-        AppError::Pdf(format!("true-text: font '{}' vanished", runs[0].font_name))
-    })?;
-    let first_bytes = encode_text(new_text, first_meta)?;
-    for (i, run) in runs.iter().enumerate() {
-        let bytes = if i == 0 {
-            first_bytes.clone()
+    let mut last_op = runs[runs.len() - 1].op_idx;
+    for (i, range) in lines.iter().enumerate() {
+        let splices = has_extra_lines && i == last_line;
+        if range.is_empty() || (!splices && old_lines[i] == new_line(i)) {
+            continue;
+        }
+        let pieces = &runs[range.clone()];
+        if let Some(plan) = planned.remove(&i) {
+            let new_text = plan.iter().filter(|p| p.text.is_some()).map(|p| p.op_idx);
+            forget_actual_text(operations, &new_text.collect::<Vec<_>>());
+            for piece in plan {
+                write_piece(&mut operations[piece.op_idx], piece);
+            }
+            continue;
+        }
+        // Extra lines start below the first piece, so the text has to as well.
+        let (changed, text) = if splices {
+            (0, new_line(i))
         } else {
-            Vec::new()
+            first_changed_piece(pieces, old_lines[i], new_line(i))
         };
-        replace_text_operand(&mut operations[run.op_idx], run.is_tj, bytes);
+        let changed_ops: Vec<usize> = pieces[changed..].iter().map(|p| p.op_idx).collect();
+        forget_actual_text(operations, &changed_ops);
+        for piece in &pieces[changed + 1..] {
+            replace_text_operand(&mut operations[piece.op_idx], piece.is_tj, Vec::new());
+        }
+        let piece = &pieces[changed];
+        let meta = font_of(piece)?;
+        if splices {
+            let (_, spliced_to) = splice_multiline_replacement(
+                operations,
+                piece.op_idx,
+                &new_lines[last_line..].join("\n"),
+                meta,
+                piece.font_size,
+                piece.is_tj,
+            )?;
+            last_op += spliced_to - piece.op_idx;
+        } else {
+            let bytes = encode_text(text, meta)?;
+            replace_text_operand(&mut operations[piece.op_idx], piece.is_tj, bytes);
+        }
     }
-    Ok(true)
+    Ok(Some(last_op))
+}
+
+/// Marked content can say in `/ActualText` what its glyphs read as, which is
+/// what search, copy and screen readers use. Once the glyphs are different it
+/// is wrong, and it would still hold the old text.
+fn forget_actual_text(operations: &mut [Operation], changed_ops: &[usize]) {
+    let mut open: Vec<usize> = Vec::new();
+    let mut outdated: Vec<usize> = Vec::new();
+    for (idx, op) in operations.iter().enumerate() {
+        match op.operator.as_str() {
+            "BMC" | "BDC" => open.push(idx),
+            "EMC" => {
+                open.pop();
+            }
+            _ if !open.is_empty() && changed_ops.contains(&idx) => outdated.extend(&open),
+            _ => {}
+        }
+    }
+    for idx in outdated {
+        if let Some(Object::Dictionary(properties)) = operations[idx].operands.get_mut(1) {
+            properties.remove(b"ActualText");
+        }
+    }
 }
 
 fn replace_text_operand(op: &mut Operation, is_tj: bool, new_bytes: Vec<u8>) {
@@ -2095,7 +2591,7 @@ fn replace_text_operand(op: &mut Operation, is_tj: bool, new_bytes: Vec<u8>) {
 /// Unsupported filters (DCTDecode, CCITTFaxDecode, etc.) still error
 /// — those encode raster images, not text content streams, so we
 /// wouldn't try to decode them for rewrite anyway.
-fn decompress_stream(stream: &Stream) -> std::result::Result<Vec<u8>, String> {
+pub(super) fn decompress_stream(stream: &Stream) -> std::result::Result<Vec<u8>, String> {
     // Happy path — lopdf handles the common single-filter cases and
     // most pairs. Returns Ok on plain /FlateDecode, /ASCIIHexDecode,
     // and direct-bytes streams.
@@ -2267,6 +2763,18 @@ fn ascii_hex_decode(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
 ///
 /// Pages where `collect_page_fonts` returns empty yield an empty Vec
 /// (not an error — the caller decides what to do).
+/// True when a decoded operation list carries an inline image marker.
+/// `BI`/`ID`/`EI` are exclusively the inline-image operators (PDF 32000
+/// 8.9.7); on well-formed content no other operator uses those names.
+/// The presence of ANY of them means lopdf's decode either truncated at
+/// the raw image bytes or mis-parsed them into garbage operations, so a
+/// re-encode of this stream is unsafe (see the guard in
+/// `rewrite_text_edits_in_place`).
+pub(super) fn ops_contain_inline_image(ops: &[Operation]) -> bool {
+    ops.iter()
+        .any(|op| matches!(op.operator.as_str(), "BI" | "ID" | "EI"))
+}
+
 pub fn list_page_text_runs(original_bytes: &[u8]) -> Result<Vec<Vec<String>>> {
     let mut cursor = Cursor::new(original_bytes);
     let doc = Document::load_from(&mut cursor)
@@ -2422,7 +2930,7 @@ fn is_ignored_extraction_char(ch: char) -> bool {
     )
 }
 
-fn ligature_expansion(ch: char) -> Option<&'static str> {
+pub(super) fn ligature_expansion(ch: char) -> Option<&'static str> {
     match ch {
         '\u{FB00}' => Some("ff"),
         '\u{FB01}' => Some("fi"),
@@ -2556,7 +3064,7 @@ fn token_overlap(a: &str, b: &str) -> f32 {
     matched as f32 / a_tokens.len().max(b_tokens.len()) as f32
 }
 
-fn encode_text(text: &str, meta: &FontMeta) -> Result<Vec<u8>> {
+pub(super) fn encode_text(text: &str, meta: &FontMeta) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for ch in text.chars() {
         let Some(cid_bytes) = meta.reverse_cmap.get(&ch) else {
@@ -2573,8 +3081,131 @@ fn encode_text(text: &str, meta: &FontMeta) -> Result<Vec<u8>> {
 // ── Tests ───────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use lopdf::dictionary;
+
+    /// Documents the lopdf 0.32 hazard the inline-image guard exists
+    /// for: a content stream with raw binary after `ID` decodes Ok but
+    /// TRUNCATED (the text after the image is gone from the op list),
+    /// and the detector flags it. If a future lopdf version starts
+    /// round-tripping inline images, this test tells us the guard can
+    /// be reconsidered.
+    #[test]
+    fn content_decode_truncates_at_inline_image_and_detector_flags_it() {
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(b"BT /F1 12 Tf 72 700 Td (before) Tj ET\n");
+        data.extend_from_slice(b"BI /W 2 /H 2 /CS /RGB /BPC 8 ID ");
+        data.extend_from_slice(&[
+            0xFF, 0x00, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x01, 0x23,
+        ]);
+        data.extend_from_slice(b" EI\nBT /F1 12 Tf 72 650 Td (after) Tj ET\n");
+
+        let count_tj_with = |ops: &[Operation], needle: &[u8]| {
+            ops.iter()
+                .filter(|op| op.operator == "Tj")
+                .filter(|op| {
+                    matches!(op.operands.first(), Some(Object::String(s, _)) if s == needle)
+                })
+                .count()
+        };
+
+        match Content::decode(&data) {
+            Ok(content) => {
+                // The detector must flag the stream regardless of how the
+                // parser mangled it.
+                assert!(
+                    ops_contain_inline_image(&content.operations),
+                    "detector missed the inline image in decoded ops: {:?}",
+                    content
+                        .operations
+                        .iter()
+                        .map(|o| o.operator.as_str())
+                        .collect::<Vec<_>>()
+                );
+                // And this documents WHY the guard matters: the content
+                // after the image did not survive the decode.
+                assert_eq!(
+                    count_tj_with(&content.operations, b"after"),
+                    0,
+                    "lopdf now preserves post-inline-image content; the \
+                     refusal guard may be relaxable"
+                );
+                assert_eq!(count_tj_with(&content.operations, b"before"), 1);
+            }
+            Err(_) => {
+                // An outright decode error is equally safe: the rewrite
+                // path already maps it to Err -> overlay fallback.
+            }
+        }
+    }
+
+    /// End-to-end: a page whose content stream carries an inline image
+    /// REFUSES the in-place rewrite (Err naming the construct) instead
+    /// of silently truncating everything after the image. The caller
+    /// maps this Err to the overlay fallback, which never re-encodes
+    /// original streams.
+    #[test]
+    fn rewrite_refuses_page_with_inline_image() {
+        use lopdf::dictionary;
+
+        let mut doc = Document::with_version("1.7");
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(b"BT /F1 12 Tf 72 700 Td (before) Tj ET\n");
+        data.extend_from_slice(b"BI /W 2 /H 2 /CS /RGB /BPC 8 ID ");
+        data.extend_from_slice(&[
+            0xFF, 0x00, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x01, 0x23,
+        ]);
+        data.extend_from_slice(b" EI\nBT /F1 12 Tf 72 650 Td (after) Tj ET\n");
+        let content_id = doc.add_object(Stream::new(dictionary! {}, data));
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save fixture");
+
+        let mut model = EditModel::default();
+        model.pages.entry(0).or_default().paragraphs.push(ParagraphEdit {
+            paragraph_id: "p0".into(),
+            original_text: "before".into(),
+            new_text: "changed".into(),
+            ..Default::default()
+        });
+
+        let err = rewrite_text_edits_in_place(&bytes, &model)
+            .expect_err("must refuse, not truncate");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("inline image"),
+            "refusal must name the construct, got: {msg}"
+        );
+    }
 
     #[test]
     fn bfchar_parse_basic() {
@@ -2637,6 +3268,7 @@ endbfrange";
             reverse_cmap: reverse,
             forward_cmap: HashMap::new(),
             code_width: 2,
+            widths: HashMap::new(),
         };
         // 'a' maps, 'z' doesn't → error.
         assert!(encode_text("az", &meta).is_err());
@@ -2696,6 +3328,7 @@ endbfrange";
             reverse_cmap: reverse,
             forward_cmap: forward,
             code_width: 1,
+            widths: HashMap::new(),
         };
         let pdf_bytes = encode_text(pdf_text, &meta).unwrap();
         let mut fonts = HashMap::new();
@@ -2735,10 +3368,11 @@ endbfrange";
             item_indices: vec![],
             item_original_texts: vec![],
             position_delta: None,
-            custom_font_id: None,
+            runs: vec![],
+            source_runs: vec![],
         };
 
-        assert!(try_rewrite_run(&mut ops, &edit, &fonts, Some(792.0)).unwrap());
+        assert!(try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &Transforms::default()).unwrap());
         let meta = fonts.get("F1").unwrap();
         let Some(Object::String(bytes, _)) = ops[1].operands.first() else {
             panic!("rewritten Tj missing string operand");
@@ -2764,6 +3398,7 @@ endbfrange";
             reverse_cmap: reverse,
             forward_cmap: forward,
             code_width: 1,
+            widths: HashMap::new(),
         };
         let pdf_bytes = encode_text(pdf_text, &meta).unwrap();
         let mut fonts = HashMap::new();
@@ -2822,10 +3457,11 @@ endbfrange";
             item_indices: vec![],
             item_original_texts: vec![],
             position_delta: None,
-            custom_font_id: None,
+            runs: vec![],
+            source_runs: vec![],
         };
 
-        assert!(try_rewrite_run(&mut ops, &edit, &fonts, Some(792.0)).unwrap());
+        assert!(try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &Transforms::default()).unwrap());
         let meta = fonts.get("F1").unwrap();
         let Some(Object::String(bytes, _)) = ops[3].operands.first() else {
             panic!("rewritten geometry Tj missing string operand");
@@ -2852,6 +3488,7 @@ endbfrange";
             reverse_cmap: reverse,
             forward_cmap: forward,
             code_width: 1,
+            widths: HashMap::new(),
         };
         let first_bytes = encode_text(first, &meta).unwrap();
         let second_bytes = encode_text(second, &meta).unwrap();
@@ -2926,10 +3563,11 @@ endbfrange";
             item_indices: vec![],
             item_original_texts: vec![],
             position_delta: None,
-            custom_font_id: None,
+            runs: vec![],
+            source_runs: vec![],
         };
 
-        assert!(!try_rewrite_run(&mut ops, &edit, &fonts, Some(792.0)).unwrap());
+        assert!(!try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &Transforms::default()).unwrap());
         let meta = fonts.get("F1").unwrap();
         let Some(Object::String(bytes, _)) = ops[3].operands.first() else {
             panic!("first ambiguous Tj missing string operand");
@@ -2957,6 +3595,7 @@ endbfrange";
             reverse_cmap: reverse,
             forward_cmap: forward,
             code_width: 2,
+            widths: HashMap::new(),
         };
 
         // Build a content stream: Tf F1 12 / Tj <encode("hello")>
@@ -2987,9 +3626,10 @@ endbfrange";
         //   [3] Tj "world"
         //   [4] Td 0 -14.4
         //   [5] Tj "123"
-        // span = (1, 5)
-        assert_eq!(span, (1, 5), "expected (1, 5), got {:?}", span);
-        assert_eq!(ops.len(), 6, "expected 6 ops total, got {}", ops.len());
+        //   [6] Td 0 28.8                (back to the first line)
+        // span = (1, 6)
+        assert_eq!(span, (1, 6), "expected (1, 6), got {:?}", span);
+        assert_eq!(ops.len(), 7, "expected 7 ops total, got {}", ops.len());
         assert_eq!(ops[2].operator, "Td");
         assert_eq!(ops[3].operator, "Tj");
         assert_eq!(ops[4].operator, "Td");
@@ -3019,6 +3659,292 @@ endbfrange";
         assert_eq!(decoded_lines, vec!["hello", "world", "123"]);
     }
 
+    const AROUND_HERE: Reach = Reach { page_height: Some(792.0), letters: AROUND };
+
+    fn real(values: &[f32]) -> Vec<Object> {
+        values.iter().map(|v| Object::Real(*v)).collect()
+    }
+
+    pub(in crate::pdf_engine) fn operation(operator: &str, operands: Vec<Object>) -> Operation {
+        Operation {
+            operator: operator.into(),
+            operands,
+        }
+    }
+
+    fn pieces_edit(original: &str, new: &str, font_size: f32) -> ParagraphEdit {
+        ParagraphEdit {
+            paragraph_id: "p0".into(),
+            bbox: crate::live::model::BboxStruct {
+                x: 72.0,
+                y: 80.0,
+                width: 300.0,
+                height: 40.0,
+            },
+            mask_bbox: None,
+            original_text: original.into(),
+            new_text: new.into(),
+            font_size,
+            color: None,
+            background_color: None,
+            font_family: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            align: None,
+            line_height: None,
+            item_indices: vec![],
+            item_original_texts: vec![],
+            position_delta: None,
+            runs: vec![],
+            source_runs: vec![],
+        }
+    }
+
+    /// Two lines, each in two pieces, at size 1 with the size in the matrix.
+    fn scaled_pieces(meta: &FontMeta) -> Vec<Operation> {
+        let mut ops = vec![operation("BT", vec![])];
+        for (x, y, text) in [
+            (72.0, 700.0, "First"),
+            (100.0, 700.0, " line"),
+            (72.0, 686.0, "Second"),
+            (110.0, 686.0, "line"),
+        ] {
+            ops.push(operation(
+                "Tf",
+                vec![Object::Name(b"F1".to_vec()), Object::Real(1.0)],
+            ));
+            ops.push(operation("Tm", real(&[11.0, 0.0, 0.0, 11.0, x, y])));
+            ops.push(tj_op(meta, text));
+        }
+        ops.push(operation("ET", vec![]));
+        ops
+    }
+
+    fn shown(ops: &[Operation], fonts: &HashMap<String, FontMeta>) -> Vec<String> {
+        collect_runs(ops, fonts, &Transforms::default())
+            .into_iter()
+            .map(|run| run.decoded)
+            .collect()
+    }
+
+    #[test]
+    fn an_edit_keeps_every_line_in_its_own_place() {
+        let fonts = HashMap::from([("F1".to_string(), single_byte_latin_meta())]);
+        let mut ops = scaled_pieces(&fonts["F1"]);
+        let before = ops.len();
+        let edit = pieces_edit("First line\nSecond line", "First line\nSecond lines here", 11.0);
+        assert!(
+            try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &Transforms::default()).unwrap()
+        );
+        assert_eq!(shown(&ops, &fonts), vec!["First", " line", "Second", "lines here"]);
+        // The size did not change, so there is no new Tf around the text.
+        assert_eq!(ops.len(), before);
+    }
+
+    #[test]
+    fn a_change_at_a_gap_between_pieces_moves_to_the_piece_before_it() {
+        let fonts = HashMap::from([("F1".to_string(), single_byte_latin_meta())]);
+        let mut ops = scaled_pieces(&fonts["F1"]);
+        let edit = pieces_edit("First line\nSecond line", "First line\nSecondary line", 11.0);
+        assert!(
+            try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &Transforms::default()).unwrap()
+        );
+        assert_eq!(shown(&ops, &fonts), vec!["First", " line", "Secondary line", ""]);
+    }
+
+    #[test]
+    fn text_after_a_ligature_is_not_hidden_behind_its_label() {
+        let start = Transforms { page: [1.0, 0.0, 0.0, 1.0, 72.0, 700.0], ..Default::default() };
+        let mut meta = single_byte_latin_meta();
+        meta.forward_cmap.insert(vec![0xFB], "\u{FB01}".into());
+        let fonts = HashMap::from([("F1".to_string(), meta)]);
+        let label = || {
+            let mut properties = lopdf::Dictionary::new();
+            properties.set("ActualText", Object::string_literal("fi"));
+            properties.set("MCID", Object::Integer(3));
+            operation("BDC", vec![Object::Name(b"Span".to_vec()), Object::Dictionary(properties)])
+        };
+        let page = |fonts: &HashMap<String, FontMeta>| {
+            vec![
+                operation("BT", vec![]),
+                operation("Tf", vec![Object::Name(b"F1".to_vec()), Object::Real(11.0)]),
+                tj_op(&fonts["F1"], "to "),
+                label(),
+                operation("Tj", vec![Object::String(vec![0xFB], lopdf::StringFormat::Hexadecimal)]),
+                operation("EMC", vec![]),
+                tj_op(&fonts["F1"], "ll it"),
+                operation("ET", vec![]),
+            ]
+        };
+        let has_label = |ops: &[Operation]| match &ops[3].operands[1] {
+            Object::Dictionary(d) => {
+                assert!(d.has(b"MCID"));
+                d.has(b"ActualText")
+            }
+            other => panic!("expected properties, got {other:?}"),
+        };
+
+        // A change after the ligature leaves it alone.
+        let mut ops = page(&fonts);
+        let edit = pieces_edit("to fill it", "to fill it now", 11.0);
+        assert!(
+            try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &start).unwrap()
+        );
+        assert_eq!(shown(&ops, &fonts), vec!["to ", "\u{FB01}", "ll it now"]);
+        assert!(has_label(&ops));
+
+        // A change in or before it takes the label away with the glyph.
+        let mut ops = page(&fonts);
+        let edit = pieces_edit("to fill it", "to pull it", 11.0);
+        assert!(
+            try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &start).unwrap()
+        );
+        assert_eq!(shown(&ops, &fonts), vec!["to ", "pull it", ""]);
+        assert!(!has_label(&ops));
+    }
+
+    #[test]
+    fn extra_lines_are_written_below_the_last_line() {
+        let fonts = HashMap::from([("F1".to_string(), single_byte_latin_meta())]);
+        let mut ops = scaled_pieces(&fonts["F1"]);
+        let edit = pieces_edit(
+            "First line\nSecond line",
+            "First line\nSecond line goes\non and\non",
+            11.0,
+        );
+        assert!(
+            try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &Transforms::default()).unwrap()
+        );
+        assert_eq!(
+            shown(&ops, &fonts),
+            vec!["First", " line", "Second line goes", "on and", "on", ""]
+        );
+        let drops: Vec<f64> = ops
+            .iter()
+            .filter(|op| op.operator == "Td")
+            .filter_map(|op| object_to_f64(&op.operands[1]))
+            .collect();
+        assert_eq!(drops.len(), 3);
+        assert!((drops[0] + 1.2).abs() < 0.001, "got {drops:?}");
+        assert!(drops.iter().sum::<f64>().abs() < 0.001, "got {drops:?}");
+
+        // With a change further up as well, the overlay has to do it.
+        let mut ops = scaled_pieces(&fonts["F1"]);
+        let runs = collect_runs(&ops, &fonts, &Transforms::default());
+        let changed = apply_multi_run_rewrite(
+            &mut ops,
+            &runs,
+            &pieces_edit("First line\nSecond line", "First new line\nSecond\nline", 11.0),
+            &fonts,
+        );
+        assert_eq!(changed.unwrap(), None);
+    }
+
+    #[test]
+    fn the_same_text_on_another_line_is_left_alone() {
+        let fonts = HashMap::from([("F1".to_string(), single_byte_latin_meta())]);
+        let row = |y: f32| {
+            [operation("Tm", real(&[11.0, 0.0, 0.0, 11.0, 72.0, y])), tj_op(&fonts["F1"], "Total")]
+        };
+        let mut ops = vec![
+            operation("BT", vec![]),
+            operation("Tf", vec![Object::Name(b"F1".to_vec()), Object::Real(1.0)]),
+        ];
+        // The last one is what an old version of the app drew over the second.
+        ops.extend([700.0, 686.8, 673.6, 688.4].into_iter().flat_map(row));
+        ops.push(operation("ET", vec![]));
+
+        let mut edit = pieces_edit("Total", "Sum", 11.0);
+        edit.bbox = crate::live::model::BboxStruct {
+            x: 72.0,
+            y: 792.0 - 686.8 - 11.0,
+            width: 26.0,
+            height: 11.0,
+        };
+        let start = Transforms::default();
+        for letters in [NEAR, AROUND] {
+            let mut ops = ops.clone();
+            let reach = Reach { page_height: Some(792.0), letters };
+            assert!(try_rewrite_run(&mut ops, &edit, &fonts, reach, &start).unwrap());
+            assert_eq!(shown(&ops, &fonts), ["Total", "Sum", "Total", "Total"]);
+            assert!(strip_stale_overlay_runs(&mut ops, &fonts, &[&edit], 792.0, &start));
+            assert_eq!(shown(&ops, &fonts), ["Total", "Sum", "Total", ""]);
+        }
+
+        // Nothing like it where the edit is: the overlay has to do it.
+        edit.bbox.y = 400.0;
+        assert!(!try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &start).unwrap());
+    }
+
+    #[test]
+    fn text_on_a_turned_page_is_found_and_moved_where_it_is_shown() {
+        let fonts = HashMap::from([("F1".to_string(), single_byte_latin_meta())]);
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Rotate" => 90,
+        });
+        let frame = PageFrame::of(&doc, page);
+        // Written sideways, so that it is upright on the turned page: 200 from
+        // the left and 100 from the top.
+        let mut ops = vec![
+            operation("BT", vec![]),
+            operation("Tf", vec![Object::Name(b"F1".to_vec()), Object::Real(11.0)]),
+            operation("Tm", real(&[0.0, 1.0, -1.0, 0.0, 100.0, 200.0])),
+            tj_op(&fonts["F1"], "Upright"),
+            operation("ET", vec![]),
+        ];
+        let mut edit = pieces_edit("Upright", "Moved", 11.0);
+        edit.bbox =
+            crate::live::model::BboxStruct { x: 200.0, y: 89.0, width: 40.0, height: 11.0 };
+        edit.position_delta = Some(crate::live::model::PositionDelta { dx: 30.0, dy: 5.0 });
+        let reach = Reach { page_height: frame.map(|f| f.height as f32), letters: NEAR };
+        assert!(try_rewrite_run(&mut ops, &edit, &fonts, reach, &Transforms::on(frame)).unwrap());
+        assert_eq!(shown(&ops, &fonts), ["Moved"]);
+        // Text runs along the shown page, so its own units need no turning.
+        assert_eq!(ops[3].operands, real(&[30.0, -5.0]));
+    }
+
+    #[test]
+    fn size_and_move_follow_the_scale_of_the_text() {
+        let fonts = HashMap::from([("F1".to_string(), single_byte_latin_meta())]);
+        // The page transform halves everything, in a stream before this one.
+        let start = Transforms::default().after(
+            &[operation("cm", real(&[0.5, 0.0, 0.0, 0.5, 0.0, 0.0]))],
+            1,
+        );
+        let mut ops = vec![
+            operation("BT", vec![]),
+            operation("Tf", vec![Object::Name(b"F1".to_vec()), Object::Real(1.0)]),
+            operation("Tm", real(&[20.0, 0.0, 0.0, 20.0, 144.0, 1400.0])),
+            tj_op(&fonts["F1"], "Heading"),
+            operation("ET", vec![]),
+        ];
+        // 10 on the page becomes 15, and the text moves 30 right and 5 down.
+        let mut edit = pieces_edit("Heading", "Heading", 15.0);
+        edit.position_delta = Some(crate::live::model::PositionDelta { dx: 30.0, dy: 5.0 });
+        assert!(try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &start).unwrap());
+        let sizes: Vec<f64> = ops
+            .iter()
+            .filter(|op| op.operator == "Tf")
+            .filter_map(|op| object_to_f64(&op.operands[1]))
+            .collect();
+        assert_eq!(sizes, vec![1.0, 1.5, 1.0]);
+        let moves: Vec<(f64, f64)> = ops
+            .iter()
+            .filter(|op| op.operator == "Td")
+            .filter_map(|op| Some((object_to_f64(&op.operands[0])?, object_to_f64(&op.operands[1])?)))
+            .collect();
+        assert!(
+            moves.iter().any(|(x, y)| (x - 3.0).abs() < 0.001 && (y + 0.5).abs() < 0.001),
+            "got {moves:?}"
+        );
+        let total = moves.iter().fold((0.0, 0.0), |sum, m| (sum.0 + m.0, sum.1 + m.1));
+        assert!(total.0.abs() < 0.001 && total.1.abs() < 0.001, "got {moves:?}");
+    }
+
     #[test]
     fn splice_multiline_handles_empty_lines() {
         // Confirm that a paragraph with consecutive newlines splits into
@@ -3035,6 +3961,7 @@ endbfrange";
             reverse_cmap: reverse,
             forward_cmap: forward,
             code_width: 2,
+            widths: HashMap::new(),
         };
         let mut ops = vec![
             Operation {
@@ -3052,9 +3979,9 @@ endbfrange";
         // "aaa\n\nbbb" — empty middle line.
         let span =
             splice_multiline_replacement(&mut ops, 1, "aaa\n\nbbb", &meta, 10.0, true).unwrap();
-        // Layout: [0] Tf, [1] Tj "aaa", [2] Td, [3] Tj "", [4] Td, [5] Tj "bbb"
-        assert_eq!(span, (1, 5));
-        assert_eq!(ops.len(), 6);
+        // Layout: [0] Tf, [1] Tj "aaa", [2] Td, [3] Tj "", [4] Td, [5] Tj "bbb", [6] Td
+        assert_eq!(span, (1, 6));
+        assert_eq!(ops.len(), 7);
         if let Some(Object::String(b, _)) = ops[3].operands.first() {
             assert!(
                 b.is_empty(),
@@ -3080,6 +4007,7 @@ endbfrange";
             reverse_cmap: reverse,
             forward_cmap: forward,
             code_width: 1,
+            widths: HashMap::new(),
         };
         let mut fonts = HashMap::new();
         fonts.insert("F1".to_string(), meta);
@@ -3126,10 +4054,11 @@ endbfrange";
             item_indices: vec![],
             item_original_texts: vec![],
             position_delta: None,
-            custom_font_id: None,
+            runs: vec![],
+            source_runs: vec![],
         };
 
-        assert!(try_rewrite_run(&mut ops, &edit, &fonts, Some(792.0)).unwrap());
+        assert!(try_rewrite_run(&mut ops, &edit, &fonts, AROUND_HERE, &Transforms::default()).unwrap());
         let encoded = ops
             .iter()
             .map(|op| op.operator.as_str())
@@ -3172,6 +4101,7 @@ endbfrange";
             reverse_cmap: reverse,
             forward_cmap: forward,
             code_width: 2,
+            widths: HashMap::new(),
         };
         // Encode 'Hi' → [0, 0x48, 0, 0x69] → decode → "Hi".
         let encoded = encode_text("Hi", &meta).unwrap();
@@ -3179,7 +4109,39 @@ endbfrange";
         assert_eq!(decode_text(&encoded, &meta), "Hi");
     }
 
-    fn single_byte_latin_meta() -> FontMeta {
+    /// Font, start on the page and text of each piece of a line after an edit in
+    /// place. `None` when the overlay has to do it.
+    pub(in crate::pdf_engine) fn line_after(
+        mut ops: Vec<Operation>,
+        edit: &ParagraphEdit,
+        fonts: &HashMap<String, FontMeta>,
+    ) -> Option<Vec<(String, f32, String)>> {
+        let runs = collect_runs(&ops, fonts, &Transforms::default());
+        apply_multi_run_rewrite(&mut ops, &runs, edit, fonts).unwrap()?;
+        let mut pen = 0.0;
+        let mut out = Vec::new();
+        for run in collect_runs(&ops, fonts, &Transforms::default()) {
+            if let Some(place) = run.place.filter(|p| p.exact) {
+                pen = place.x;
+            }
+            let moves: f32 = match &ops[run.op_idx].operands[0] {
+                Object::Array(items) => items.iter().filter_map(object_to_f64).sum::<f64>() as f32,
+                _ => 0.0,
+            };
+            pen -= moves * run.font_size / 1000.0;
+            let start = (pen * 100.0).round() / 100.0;
+            for c in run.decoded.chars() {
+                pen += fonts[&run.font_name].widths[&c] * run.font_size / 1000.0;
+                pen += if c == ' ' { run.setting.word_space } else { 0.0 };
+            }
+            if !run.decoded.is_empty() {
+                out.push((run.font_name, start, run.decoded));
+            }
+        }
+        Some(out)
+    }
+
+    pub(in crate::pdf_engine) fn single_byte_latin_meta() -> FontMeta {
         let mut forward = HashMap::new();
         let mut reverse = HashMap::new();
         for code in 0x20u8..=0x7eu8 {
@@ -3191,6 +4153,7 @@ endbfrange";
             reverse_cmap: reverse,
             forward_cmap: forward,
             code_width: 1,
+            widths: HashMap::new(),
         }
     }
 
@@ -3253,11 +4216,12 @@ endbfrange";
             item_indices: vec![],
             item_original_texts: vec![],
             position_delta: None,
-            custom_font_id: None,
+            runs: vec![],
+            source_runs: vec![],
         };
 
         let start = Instant::now();
-        let got = try_rewrite_multi_run(&mut ops, &edit, &fonts).unwrap();
+        let got = try_rewrite_multi_run(&mut ops, &edit, &fonts, AROUND_HERE, &Transforms::default()).unwrap();
         let elapsed = start.elapsed();
         assert!(got.is_none(), "no window should match the absent phrase");
         // The bounded scan is O(runs × original_len) ≈ a few hundred K
@@ -3319,10 +4283,11 @@ endbfrange";
             item_indices: vec![],
             item_original_texts: vec![],
             position_delta: None,
-            custom_font_id: None,
+            runs: vec![],
+            source_runs: vec![],
         };
 
-        let got = try_rewrite_multi_run(&mut ops, &edit, &fonts).unwrap();
+        let got = try_rewrite_multi_run(&mut ops, &edit, &fonts, AROUND_HERE, &Transforms::default()).unwrap();
         assert!(got.is_some(), "consecutive-run paragraph should still match");
     }
 }

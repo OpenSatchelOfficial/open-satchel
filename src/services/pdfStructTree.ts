@@ -44,6 +44,8 @@ import {
   PDFString, PDFHexString, PDFRawStream,
 } from 'pdf-lib'
 import { buildBasicXmp } from './pdfAXmp'
+import { pruneUnreachablePdfObjects } from './pdfOps'
+import { pdfText } from './pdfStrings'
 import {
   parseContentStream, getPageContentBytes, replacePageContents,
   type ContentStreamOp,
@@ -246,6 +248,9 @@ export async function installStructTree(
     doc.catalog.set(PDFName.of('Metadata'), xmpRef)
   }
 
+  // The tree from before has descriptions and text of its own. Without this
+  // it stayed in the file, also for pages that were deleted.
+  pruneUnreachablePdfObjects(doc)
   return new Uint8Array(await doc.save())
 }
 
@@ -525,10 +530,10 @@ function materializeElem(doc: PDFDocument, spec: StructElemSpec, parent: PDFRef)
     const page = doc.getPage(spec.pageIndex)
     elem.set(PDFName.of('Pg'), page.ref)
   }
-  if (spec.Alt !== undefined) elem.set(PDFName.of('Alt'), PDFString.of(spec.Alt))
-  if (spec.ActualText !== undefined) elem.set(PDFName.of('ActualText'), PDFString.of(spec.ActualText))
+  if (spec.Alt !== undefined) elem.set(PDFName.of('Alt'), pdfText(spec.Alt))
+  if (spec.ActualText !== undefined) elem.set(PDFName.of('ActualText'), pdfText(spec.ActualText))
   if (spec.Lang) elem.set(PDFName.of('Lang'), PDFString.of(spec.Lang))
-  if (spec.T) elem.set(PDFName.of('T'), PDFString.of(spec.T))
+  if (spec.T) elem.set(PDFName.of('T'), pdfText(spec.T))
   const attrs: any[] = []
   if (spec.BBox) {
     const a = ctx.obj(spec.BBox.map(n => PDFNumber.of(n))) as any
@@ -651,7 +656,7 @@ export async function setFigureAltText(
   walk(rootDict)
 
   if (!found) return null
-  ;(found as PDFDict).set(PDFName.of('Alt'), PDFString.of(altText))
+  ;(found as PDFDict).set(PDFName.of('Alt'), pdfText(altText))
   return new Uint8Array(await doc.save())
 }
 

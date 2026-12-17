@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { useUIStore } from '../../stores/uiStore'
 import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
 import type { PdfFormatState } from './index'
 import FabricCanvas from './FabricCanvas'
+import FindHighlights from './FindHighlights'
 import FormFieldRenderer from './FormFieldRenderer'
 import EditableTextLayer from './EditableTextLayer'
 import EditableParagraphLayer from './EditableParagraphLayer'
@@ -12,6 +13,10 @@ import EditableImageLayer from './EditableImageLayer'
 import { RulersGuides, type Guide } from '../../components/editor/RulersGuides'
 import PdfiumPageView from '../../components/viewer/PdfiumPageView'
 import { shouldUsePdfiumRender } from '../../services/pdfiumRender'
+import { leavePicture, showLeftPicture } from './pagePictures'
+import { opensOnClick, openPageByClick } from './scrollPage'
+import type { PageSize } from './PdfViewer'
+import { PAGE_CANVAS } from '../../services/pageCanvas'
 
 // Stable reference so a missing key doesn't synthesize a new empty
 // array on each render — would loop `useSyncExternalStore` infinitely.
@@ -23,6 +28,11 @@ interface Props {
   pageIndex: number
   displayIndex: number
   rotation: number
+  /** The page that can be edited. A page that is not open only shows the changes
+   *  that are not saved yet. */
+  open: boolean
+  /** Its size when it was last on screen, so that the pages below don't jump. */
+  knownSize?: PageSize
   /** Reports the rendered (zoom-applied) dimensions back to the
    *  parent so PdfViewer can size virtualization placeholders to
    *  match. Called once per render. */
@@ -35,9 +45,14 @@ export default function PageRenderer({
   pageIndex,
   displayIndex,
   rotation,
+  open,
+  knownSize,
   onDimensions,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const pageRef = useRef<HTMLDivElement>(null)
+  const pictureRef = useRef<HTMLDivElement>(null)
+  const removePictureRef = useRef<() => void>(() => {})
   const zoom = useUIStore((s) => s.zoom)
   const tool = useUIStore((s) => s.tool)
   const readMode = useUIStore((s) => s.readMode)
@@ -56,8 +71,18 @@ export default function PageRenderer({
   // which JSON-array-marshals the full 33 MB per call — multi-second
   // freeze on click-thumbnail page swaps.
   const filePath = useTabStore((s) => s.tabs.find((t) => t.id === tabId)?.filePath)
-  const isDirty = useTabStore((s) => s.tabs.find((t) => t.id === tabId)?.isDirty ?? false)
-  const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null)
+  const hasUnsavedEdits = useTabStore((s) => s.tabs.find((t) => t.id === tabId)?.isDirty ?? false)
+  const diskIsNewer = useFormatStore((s) => (s.data[tabId] as PdfFormatState | undefined)?._diskIsNewer === true)
+  const isDirty = hasUnsavedEdits || diskIsNewer
+  const [dimensions, setDimensions] = useState<PageSize | null>(knownSize ?? null)
+
+  const pdfDocRef = useRef(pdfDoc)
+  pdfDocRef.current = pdfDoc
+  useLayoutEffect(() => {
+    removePictureRef.current = showLeftPicture(pdfDoc, pageIndex, pictureRef.current)
+    return () => leavePicture(pdfDocRef.current, pageIndex, pageRef.current)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Pdfium native view path: heavy doc + view-only mode = swap pdfjs
   // canvas for a pdfium-rendered PNG. Editor stays on pdfjs because
@@ -71,6 +96,11 @@ export default function PageRenderer({
   const useNativeRender =
     !!pdfBytes && shouldUsePdfiumRender(pdfBytes) && isViewOnly
   const [nativeFailed, setNativeFailed] = useState(false)
+  const onNativeError = useCallback((err: unknown) => {
+    console.warn('[PageRenderer] pdfium render failed, falling back to pdfjs:', err)
+    setNativeFailed(true)
+  }, [])
+  const onNativeShown = useCallback(() => removePictureRef.current(), [])
   const [renderReady, setRenderReady] = useState(false)
   const renderReadyDocRef = useRef<PDFDocumentProxy | null>(null)
   const renderReadyBytesRef = useRef<Uint8Array | null>(null)
@@ -129,6 +159,7 @@ export default function PageRenderer({
         if (useNativeRender && !nativeFailed) {
           canvas.width = 0
           canvas.height = 0
+          delete canvas.dataset.pagePicture
           canvas.style.width = `${displayViewport.width}px`
           canvas.style.height = `${displayViewport.height}px`
           canvas.dataset.ready = '1'
@@ -151,7 +182,7 @@ export default function PageRenderer({
         const offscreen = document.createElement('canvas')
         offscreen.width = Math.floor(viewport.width)
         offscreen.height = Math.floor(viewport.height)
-        const offCtx = offscreen.getContext('2d')!
+        const offCtx = offscreen.getContext('2d', PAGE_CANVAS)!
         await page.render({ canvasContext: offCtx, viewport }).promise
         if (cancelled) { page.cleanup(); return }
 
@@ -161,6 +192,8 @@ export default function PageRenderer({
         canvas.style.height = `${displayViewport.height}px`
         const ctx = canvas.getContext('2d')!
         ctx.drawImage(offscreen, 0, 0)
+        canvas.dataset.pagePicture = '1'
+        removePictureRef.current()
 
         // Signal paint completion so EditableParagraphLayer can sample
         // bg colors without racing against an unpainted canvas. Without
@@ -193,7 +226,9 @@ export default function PageRenderer({
 
   return (
     <div
+      ref={pageRef}
       data-page-display-index={displayIndex}
+      onClick={open || !opensOnClick(tool) ? undefined : (e) => openPageByClick(displayIndex, e)}
       style={{
         position: 'relative',
         marginBottom: 12,
@@ -246,13 +281,12 @@ export default function PageRenderer({
             // bytes diverge — fall back to byte-based render to
             // pick up the staged changes.
             filePath={!isDirty && filePath ? filePath : undefined}
-            onError={(err) => {
-              console.warn('[PageRenderer] pdfium render failed, falling back to pdfjs:', err)
-              setNativeFailed(true)
-            }}
+            onError={onNativeError}
+            onShown={onNativeShown}
           />
         </div>
       )}
+      <div ref={pictureRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
       {dimensions && (
         <FormFieldRenderer
           tabId={tabId}
@@ -261,6 +295,7 @@ export default function PageRenderer({
           zoom={zoom}
           pageWidth={dimensions.width}
           pageHeight={dimensions.height}
+          rotation={rotation}
         />
       )}
       {/* Modeless-editing architecture (docs/MODELESS.md Phases A+C).
@@ -285,7 +320,7 @@ export default function PageRenderer({
           width={dimensions.width}
           height={dimensions.height}
           pdfDoc={pdfDoc}
-          interactive={!readMode}
+          interactive={open && !readMode}
         />
       )}
       {dimensions && (
@@ -295,7 +330,9 @@ export default function PageRenderer({
           pdfDoc={pdfDoc}
           width={dimensions.width}
           height={dimensions.height}
-          active={!readMode && (tool === 'edit_text' || tool === 'text' || tool === 'mark_redaction')}
+          rotation={rotation}
+          open={open}
+          active={open && !readMode && (tool === 'edit_text' || tool === 'text' || tool === 'mark_redaction')}
           renderReady={renderReadyForCurrentDoc}
         />
       )}
@@ -310,7 +347,7 @@ export default function PageRenderer({
           pdfDoc={pdfDoc}
           width={dimensions.width}
           height={dimensions.height}
-          active={!readMode && (tool === 'edit_image' || tool === 'mark_redaction')}
+          active={open && !readMode && (tool === 'edit_image' || tool === 'mark_redaction')}
           markRedactionMode={tool === 'mark_redaction'}
           renderReady={renderReadyForCurrentDoc}
         />
@@ -319,6 +356,9 @@ export default function PageRenderer({
           the primary edit UI. Span-level remains as a manual-opt fallback
           for users who need TJ-element precision. */}
       {false && <EditableTextLayer tabId={tabId} pageIndex={pageIndex} pdfDoc={pdfDoc} width={0} height={0} />}
+      {dimensions && (
+        <FindHighlights tabId={tabId} pdfDoc={pdfDoc} pageIndex={pageIndex} rotation={rotation} />
+      )}
       {dimensions && (showRulers || showGrid || guides.length > 0) && (
         <RulersGuides
           fabricCanvas={null}

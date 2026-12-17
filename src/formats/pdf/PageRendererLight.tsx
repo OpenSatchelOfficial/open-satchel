@@ -33,9 +33,14 @@
 //   PageRenderer (full) ≈ pdfjs canvas + 4 overlay layers ≈ 30MB heap
 //   PageRendererLight   ≈ pdfjs canvas only             ≈ 1MB heap
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useUIStore } from '../../stores/uiStore'
 import FormFieldRenderer from './FormFieldRenderer'
+import FindHighlights from './FindHighlights'
+import { leavePicture, showLeftPicture } from './pagePictures'
+import { opensOnClick, openPageByClick } from './scrollPage'
+import type { PageSize } from './PdfViewer'
+import { PAGE_CANVAS } from '../../services/pageCanvas'
 
 interface Props {
   tabId: string
@@ -52,6 +57,8 @@ interface Props {
    *  at full DPR so the user never sees a blurry-to-sharp flash
    *  when scrolling. */
   nearActive?: boolean
+  /** Its size when it was last on screen, so that the pages below don't jump. */
+  knownSize?: PageSize
 }
 
 export default function PageRendererLight({
@@ -62,12 +69,22 @@ export default function PageRendererLight({
   onDimensions,
   pdfDoc,
   nearActive = false,
+  knownSize,
 }: Props) {
   const zoom = useUIStore((s) => s.zoom)
   const tool = useUIStore((s) => s.tool)
-  const setCurrentPage = useUIStore((s) => s.setCurrentPage)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null)
+  const pageRef = useRef<HTMLDivElement>(null)
+  const pictureRef = useRef<HTMLDivElement>(null)
+  const removePictureRef = useRef<() => void>(() => {})
+  const [dimensions, setDimensions] = useState<PageSize | null>(knownSize ?? null)
+  const pdfDocRef = useRef(pdfDoc)
+  pdfDocRef.current = pdfDoc
+  useLayoutEffect(() => {
+    removePictureRef.current = showLeftPicture(pdfDoc, pageIndex, pictureRef.current)
+    return () => leavePicture(pdfDocRef.current, pageIndex, pageRef.current)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   // onDimensions is a fresh function on every PdfViewer render —
   // capturing it as a dep would re-run the dimensions effect on
   // every parent re-render too. Read via ref instead.
@@ -113,16 +130,26 @@ export default function PageRendererLight({
 
         // Render viewport at preview scale → cheaper bitmap.
         const renderVp = page.getViewport({ scale: renderScale, rotation: effectiveRotation })
-        const canvas = canvasRef.current
-        if (!canvas) return
+        const shown = canvasRef.current
+        if (!shown) return
+        // A page that shows something already keeps it until the new picture is done.
+        const canvas = shown.dataset.pagePicture ? document.createElement('canvas') : shown
         canvas.width = Math.max(1, Math.floor(renderVp.width))
         canvas.height = Math.max(1, Math.floor(renderVp.height))
-        const ctx = canvas.getContext('2d')
+        const ctx = canvas.getContext('2d', PAGE_CANVAS)
         if (!ctx) return
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         renderTask = page.render({ canvasContext: ctx as any, viewport: renderVp })
         await renderTask.promise
         if (cancelled) return
+        if (canvas !== shown) {
+          shown.width = canvas.width
+          shown.height = canvas.height
+          shown.getContext('2d')?.drawImage(canvas, 0, 0)
+          canvas.width = 0
+        }
+        shown.dataset.pagePicture = '1'
+        removePictureRef.current()
       } catch (err) {
         // Cancellation throws RenderingCancelledException — silently
         // swallow that one (it's the expected outcome of unmount-
@@ -149,7 +176,7 @@ export default function PageRendererLight({
         // calc doesn't jitter; only the bitmap is freed.
         if (cancelled) {
           const canvas = canvasRef.current
-          if (canvas) {
+          if (canvas && !canvas.dataset.pagePicture) {
             canvas.width = 0
             canvas.height = 0
           }
@@ -171,27 +198,15 @@ export default function PageRendererLight({
     }
   }, [pdfDoc, pageIndex, zoom, rotation, nearActive])
 
-  // Tools that need a FabricCanvas on the clicked page (Add Text,
-  // Highlight, etc). When the user fires one of these on a Light
-  // page the click should make the page active so the next click
-  // hits the freshly mounted full PageRenderer's Fabric.
-  const ANNOTATION_TOOLS = new Set([
-    'text', 'image', 'sticky_note', 'highlight', 'highlight_area',
-    'underline', 'strikethrough', 'mark_redaction', 'redact', 'shape_rect', 'shape_circle',
-    'shape_line', 'shape_arrow', 'stamp', 'wipe_off', 'textbox_note',
-    'link', 'draw', 'signature',
-  ])
-  const onWrapperClick = () => {
-    if (ANNOTATION_TOOLS.has(tool)) {
-      setCurrentPage(displayIndex)
-    }
-  }
+  // Most tools work on the open page only. A click with one of them opens the page.
+  const opens = opensOnClick(tool)
 
   return (
     <div
+      ref={pageRef}
       data-page-display-index={displayIndex}
       data-page-light="1"
-      onClick={onWrapperClick}
+      onClick={opens ? (e) => openPageByClick(displayIndex, e) : undefined}
       style={{
         position: 'relative',
         width: dimensions?.width ?? 612 * zoom,
@@ -200,7 +215,7 @@ export default function PageRendererLight({
         background: '#fff',
         flexShrink: 0,
         boxShadow: '0 1px 3px rgba(0,0,0,0.12)',
-        cursor: ANNOTATION_TOOLS.has(tool) ? 'pointer' : 'default',
+        cursor: opens ? 'pointer' : 'default',
       }}
     >
       {/* Canvas always mounted so the render effect has a target.
@@ -215,6 +230,7 @@ export default function PageRendererLight({
           userSelect: 'none',
         }}
       />
+      <div ref={pictureRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
       {dimensions && (
         <FormFieldRenderer
           tabId={tabId}
@@ -223,7 +239,11 @@ export default function PageRendererLight({
           zoom={zoom}
           pageWidth={dimensions.width}
           pageHeight={dimensions.height}
+          rotation={rotation}
         />
+      )}
+      {dimensions && (
+        <FindHighlights tabId={tabId} pdfDoc={pdfDoc} pageIndex={pageIndex} rotation={rotation} />
       )}
     </div>
   )

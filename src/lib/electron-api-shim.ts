@@ -25,6 +25,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { readFile as fsReadFile, writeFile as fsWriteFile } from '@tauri-apps/plugin-fs'
 import { PDFDocument } from 'pdf-lib'
+import { copyPagesOnly, fileOfPages, keepFormFields, pruneUnreachablePdfObjects } from '../services/copyPages'
 
 // ── Environment detection ───────────────────────────────────────────
 // Tauri injects __TAURI_INTERNALS__ on the global scope at boot, well
@@ -133,12 +134,19 @@ const tauriFile = {
     // (returns the chosen path with no write), then route the write
     // through plugin-fs.writeFile to bypass the JSON-array marshal.
     // Same rationale as `save` above.
-    const picked = await invoke<string | null>('pick_save_path', {
-      suggestedName: suggestedName ?? null,
-    })
+    const picked = await this.pickSavePath(suggestedName)
     if (!picked) return null
     await fsWriteFile(picked, bytes)
     return picked
+  },
+  /** Open the Save As dialog and return ONLY the chosen path — no write.
+   *  Lets a caller confirm the destination BEFORE running a destructive
+   *  committing save (e.g. one that burns a redaction + clears undo), so
+   *  cancelling the dialog leaves the in-session document untouched. */
+  async pickSavePath(suggestedName?: string): Promise<string | null> {
+    return invoke<string | null>('pick_save_path', {
+      suggestedName: suggestedName ?? null,
+    })
   },
   async openMultiple(): Promise<FilePair[] | null> {
     const picked = await openDialog({ multiple: true })
@@ -224,6 +232,7 @@ interface FontInfoRust {
   file_name: string
   path: string
   source: 'system' | 'imported'
+  ps_name?: string
 }
 function adaptFontEntry(f: FontInfoRust) {
   return { id: f.id, name: f.name, fileName: f.file_name, style: f.style }
@@ -236,7 +245,7 @@ const tauriFont = {
   },
   async listSystem() {
     const system = await invoke<FontInfoRust[]>('font_list_system').catch(() => [])
-    return system.map((f) => ({ id: f.id, name: f.name, family: f.family, style: f.style, fileName: f.file_name }))
+    return system.map((f) => ({ id: f.id, name: f.name, family: f.family, style: f.style, fileName: f.file_name, psName: f.ps_name }))
   },
   async import() {
     const r = await invoke<FontInfoRust | null>('font_import_file')
@@ -399,6 +408,13 @@ const browserFile = {
     downloadBytes(bytes, name)
     return name
   },
+  async pickSavePath(suggestedName?: string): Promise<string | null> {
+    // Browser mode has no real path picker; return the intended name so
+    // the caller's subsequent save() download uses it.
+    return suggestedName
+      || (globalThis as unknown as { __lastSavedName?: string }).__lastSavedName
+      || `document-${Date.now()}.pdf`
+  },
   async openMultiple(): Promise<FilePair[] | null> {
     const files = await promptFilePick({ multiple: true })
     if (!files) return null
@@ -507,9 +523,11 @@ async function pdfMerge(bytesArray: Uint8Array[]): Promise<Uint8Array> {
   const merged = await PDFDocument.create()
   for (const bytes of bytesArray) {
     const src = await PDFDocument.load(bytes)
-    const copied = await merged.copyPages(src, src.getPageIndices())
+    const copied = await copyPagesOnly(merged, src, src.getPageIndices())
     copied.forEach((p) => merged.addPage(p))
+    keepFormFields(merged, src, copied)
   }
+  pruneUnreachablePdfObjects(merged)
   return new Uint8Array(await merged.save())
 }
 
@@ -517,12 +535,9 @@ async function pdfSplit(bytes: Uint8Array, ranges: [number, number][]): Promise<
   const src = await PDFDocument.load(bytes)
   const out: Uint8Array[] = []
   for (const [start, end] of ranges) {
-    const part = await PDFDocument.create()
     const indices: number[] = []
     for (let i = start; i <= end; i++) indices.push(i)
-    const copied = await part.copyPages(src, indices)
-    copied.forEach((p) => part.addPage(p))
-    out.push(new Uint8Array(await part.save()))
+    out.push(new Uint8Array(await (await fileOfPages(src, indices)).save()))
   }
   return out
 }

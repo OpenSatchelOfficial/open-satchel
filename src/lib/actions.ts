@@ -16,6 +16,7 @@ import { printPdfTab } from '../services/pdfPrint'
 import { useUIStore } from '../stores/uiStore'
 import { countManualRedactions } from '../services/pdfManualRedactions'
 import { humanizeDegradation } from '../services/saveDegradations'
+import { abandonSave, completeSave } from '../formats/pdf/saveCommit'
 
 export interface EncryptedPdfOpenRequest {
   id: string
@@ -281,7 +282,23 @@ export async function openFromPath(path: string, preloadedBytes?: Uint8Array): P
   await openLoadedOrEncryptedPdf(loaded.path, name, loaded.bytes)
 }
 
+/** A file that is open with unsaved changes is only brought to the front.
+ *  Loading it again would replace those changes with the copy on disk. */
+function showOpenUnsavedTab(path: string): string | null {
+  const { tabs, setActiveTab } = useTabStore.getState()
+  const tab = tabs.find((t) => t.filePath === path)
+  if (!tab?.isDirty) return null
+  setActiveTab(tab.id)
+  useUIStore.getState().setSaveNotice({
+    tone: 'info',
+    message: `"${tab.fileName}" is already open and has unsaved changes, so it was not loaded again.`,
+    expiresAt: Date.now() + 8000,
+  })
+  return tab.id
+}
+
 async function openLoadedOrEncryptedPdf(path: string, name: string, bytes: Uint8Array): Promise<void> {
+  if (showOpenUnsavedTab(path)) return
   if (detectFormat(path) === 'pdf' && isEncrypted(bytes)) {
     if (!encryptedPdfOpenHandler) {
       throw new Error('This PDF is encrypted and needs a password before it can be opened.')
@@ -337,6 +354,17 @@ async function openEncryptedLoadedPdf(
   const password = normalizeOpenPassword(passwordInput)
   if (detectFormat(path) !== 'pdf') {
     throw new Error('Encrypted open is only supported for PDF files.')
+  }
+  const unsavedTabId = showOpenUnsavedTab(path)
+  if (unsavedTabId) {
+    return {
+      tabId: unsavedTabId,
+      path,
+      name,
+      encrypted: isEncrypted(bytes),
+      decryptedBytes: bytes.byteLength,
+      sourceBytes: bytes.byteLength,
+    }
   }
   if (!isEncrypted(bytes)) {
     const tabId = await openLoadedFile(path, name, bytes)
@@ -401,6 +429,8 @@ async function openLoadedFile(path: string, name: string, bytes: Uint8Array): Pr
     throw new Error(`No handler registered for format ${format}`)
   }
 
+  const unsavedTabId = showOpenUnsavedTab(path)
+  if (unsavedTabId) return unsavedTabId
   const wasAlreadyOpen = useTabStore.getState().tabs.some((t) => t.filePath === path)
   const tabId = useTabStore.getState().openTab(path, name, format)
   try {
@@ -417,13 +447,50 @@ async function openLoadedFile(path: string, name: string, bytes: Uint8Array): Pr
   return tabId
 }
 
-async function saveActiveTabImpl(): Promise<void> {
-  const { activeTabId, tabs, setTabDirty } = useTabStore.getState()
-  if (!activeTabId) return
-  const tab = tabs.find((t) => t.id === activeTabId)
+const runningSaves = new Map<string, Promise<void>>()
+
+/** Autosave and Ctrl+S can overlap. Saves of one tab wait for each other, so
+ *  an older one can never finish last and overwrite a newer file. */
+function oneSaveAtATime(tabId: string, run: () => Promise<void>): Promise<void> {
+  const previous = runningSaves.get(tabId) ?? Promise.resolve()
+  const current = previous.catch(() => undefined).then(run)
+  runningSaves.set(tabId, current)
+  const forget = () => {
+    if (runningSaves.get(tabId) === current) runningSaves.delete(tabId)
+  }
+  current.then(forget, forget)
+  return current
+}
+
+/** Write a finished save to disk. The tab only counts as saved when nothing
+ *  changed in the document while the save was running. `newName` is for Save
+ *  As: the tab has to point at the new file before it counts as saved, because
+ *  a saved tab is shown straight from its file. */
+async function writeSavedFile(
+  tabId: string,
+  bytes: Uint8Array,
+  path: string,
+  newName?: string,
+): Promise<void> {
+  try {
+    await window.api.file.save(bytes, path)
+  } catch (err) {
+    abandonSave(tabId)
+    throw err
+  }
+  if (newName) useTabStore.getState().setTabFilePath(tabId, path, newName)
+  if (completeSave(tabId)) useTabStore.getState().setTabDirty(tabId, false)
+}
+
+async function saveTabImpl(tabId: string): Promise<void> {
+  const tab = useTabStore.getState().tabs.find((t) => t.id === tabId)
   if (!tab) return
   const handler = getHandler(tab.format)
   if (!handler) return
+  if (!tab.filePath) {
+    await saveTabAsImpl(tabId)
+    return
+  }
 
   // Fast no-op for explicit Ctrl+S on a clean tab. Without this guard
   // we'd invoke pdfHandler.save (which returns state.pdfBytes verbatim
@@ -431,57 +498,51 @@ async function saveActiveTabImpl(): Promise<void> {
   // Tauri IPC + JSON-array conversion + disk write — typically 0.5-2s
   // for a 5MB file. Editors like VS Code treat Ctrl+S on a clean
   // buffer as a no-op; match that.
-  if (!tab.isDirty && tab.filePath) {
-    return
-  }
-  if (!(await confirmPendingRedactionSave(activeTabId))) return
+  if (!tab.isDirty) return
+  if (!(await confirmPendingRedactionSave(tabId))) return
 
   const t0 = performance.now()
-  const bytes = await handler.save(activeTabId)
+  const bytes = await handler.save(tabId)
   const tHandlerSave = performance.now()
-  if (tab.filePath) {
-    await window.api.file.save(bytes, tab.filePath)
-    const tDiskWrite = performance.now()
-    if (tDiskWrite - t0 > 500) {
-      console.log(
-        `[saveActiveTab] slow save: handler=${(tHandlerSave - t0).toFixed(0)}ms ` +
-        `disk=${(tDiskWrite - tHandlerSave).toFixed(0)}ms ` +
-        `bytes=${bytes.byteLength}`,
-      )
-    }
-    setTabDirty(activeTabId, false)
-    showPostSaveWarning(activeTabId)
-  } else {
-    await saveActiveTabAsImpl()
+  await writeSavedFile(tabId, bytes, tab.filePath)
+  const tDiskWrite = performance.now()
+  if (tDiskWrite - t0 > 500) {
+    console.log(
+      `[saveTab] slow save: handler=${(tHandlerSave - t0).toFixed(0)}ms ` +
+      `disk=${(tDiskWrite - tHandlerSave).toFixed(0)}ms ` +
+      `bytes=${bytes.byteLength}`,
+    )
   }
+  showPostSaveWarning(tabId)
 }
 
 export async function saveActiveTab(): Promise<void> {
+  const { activeTabId } = useTabStore.getState()
+  if (!activeTabId) return
   try {
-    await saveActiveTabImpl()
+    await oneSaveAtATime(activeTabId, () => saveTabImpl(activeTabId))
   } catch (err) {
     showSaveFailure('saveActiveTab', err)
     throw err
   }
 }
 
-async function saveActiveTabAsImpl(): Promise<void> {
-  const { activeTabId, tabs, setTabDirty, setTabFilePath } = useTabStore.getState()
-  if (!activeTabId) return
-  const tab = tabs.find((t) => t.id === activeTabId)
+async function saveTabAsImpl(tabId: string): Promise<void> {
+  const tab = useTabStore.getState().tabs.find((t) => t.id === tabId)
   if (!tab) return
   const handler = getHandler(tab.format)
   if (!handler) return
-  if (!(await confirmPendingRedactionSave(activeTabId))) return
+  if (!(await confirmPendingRedactionSave(tabId))) return
 
-  const bytes = await handler.save(activeTabId)
-  const newPath = await window.api.file.saveAs(bytes)
+  // Ask where to save first. The save itself burns in redactions and can
+  // clear the undo history, so it must not run when the user cancels here.
+  const newPath = await window.api.file.pickSavePath(tab.fileName)
   if (!newPath) return
 
   const newName = newPath.split(/[/\\]/).pop() ?? tab.fileName
-  setTabFilePath(activeTabId, newPath, newName)
-  setTabDirty(activeTabId, false)
-  showPostSaveWarning(activeTabId)
+  const bytes = await handler.save(tabId)
+  await writeSavedFile(tabId, bytes, newPath, newName)
+  showPostSaveWarning(tabId)
   try {
     await window.api.recent.add(newPath, newName, tab.format)
   } catch (err) {
@@ -490,8 +551,10 @@ async function saveActiveTabAsImpl(): Promise<void> {
 }
 
 export async function saveActiveTabAs(): Promise<void> {
+  const { activeTabId } = useTabStore.getState()
+  if (!activeTabId) return
   try {
-    await saveActiveTabAsImpl()
+    await oneSaveAtATime(activeTabId, () => saveTabAsImpl(activeTabId))
   } catch (err) {
     showSaveFailure('saveActiveTabAs', err)
     throw err
@@ -500,24 +563,10 @@ export async function saveActiveTabAs(): Promise<void> {
 
 // Save a specific tab by id. Used by useAutoSave and anywhere else that
 // needs to save a non-active tab (e.g. "save all").
-async function saveTabByIdImpl(tabId: string): Promise<void> {
-  const { tabs, setTabDirty } = useTabStore.getState()
-  const tab = tabs.find((t) => t.id === tabId)
-  if (!tab) return
-  const handler = getHandler(tab.format)
-  if (!handler) return
-  if (!(await confirmPendingRedactionSave(tabId))) return
-  const bytes = await handler.save(tabId)
-  if (tab.filePath) {
-    await window.api.file.save(bytes, tab.filePath)
-    setTabDirty(tabId, false)
-    showPostSaveWarning(tabId)
-  }
-}
-
 export async function saveTabById(tabId: string): Promise<void> {
+  if (!useTabStore.getState().tabs.find((t) => t.id === tabId)?.filePath) return
   try {
-    await saveTabByIdImpl(tabId)
+    await oneSaveAtATime(tabId, () => saveTabImpl(tabId))
   } catch (err) {
     showSaveFailure('saveTabById', err)
     throw err
@@ -544,16 +593,68 @@ export async function printActiveTab(): Promise<void> {
   console.info('[print] no document-print path for format:', tab.format)
 }
 
-export function closeActiveTab(): void {
-  const { activeTabId, closeTab } = useTabStore.getState()
-  if (!activeTabId) return
-  const format = useFormatStore.getState()
-  // Clean up the format state first, then close the tab.
-  const tab = useTabStore.getState().tabs.find((t) => t.id === activeTabId)
-  if (tab) {
-    const handler = getHandler(tab.format)
-    handler?.cleanup?.(activeTabId)
+/** Save a tab on the way out. Returns false when it is still unsaved, either
+ *  because the save failed or because the user backed out of a question. */
+async function saveBeforeClosing(tabId: string): Promise<boolean> {
+  try {
+    useTabStore.getState().setActiveTab(tabId)
+    await oneSaveAtATime(tabId, () => saveTabImpl(tabId))
+  } catch (err) {
+    showSaveFailure('saveBeforeClosing', err)
+    return false
   }
-  format.clearFormatState(activeTabId)
-  closeTab(activeTabId)
+  return !useTabStore.getState().tabs.find((t) => t.id === tabId)?.isDirty
+}
+
+/** Ask about unsaved work before something closes it. Returns true when it is
+ *  fine to go on: everything is saved, or the user chose not to save. */
+async function askAboutUnsaved(
+  tabs: Array<{ id: string; fileName: string }>,
+  before: string,
+): Promise<boolean> {
+  if (tabs.length === 0) return true
+  const ui = useUIStore.getState()
+  // Another question is already on screen. Answer that one first.
+  if (ui.confirmDialog) return false
+  const single = tabs.length === 1
+  const names = tabs.slice(0, 8).map((t) => `• ${t.fileName}`)
+  if (tabs.length > 8) names.push(`and ${tabs.length - 8} more`)
+  const answer = await ui.requestChoice({
+    title: single ? `Save changes to "${tabs[0].fileName}"?` : `Save changes to ${tabs.length} files?`,
+    message:
+      (single ? '' : `${names.join('\n')}\n\n`) +
+      `Changes that are not saved are lost ${before}.`,
+    confirmLabel: single ? 'Save' : 'Save all',
+    otherLabel: "Don't save",
+    cancelLabel: 'Cancel',
+    tone: 'warn',
+  })
+  if (answer === 'cancel') return false
+  if (answer === 'other') return true
+  for (const tab of tabs) {
+    if (!(await saveBeforeClosing(tab.id))) return false
+  }
+  return true
+}
+
+/** Same question for the whole window, for closing or restarting the app. */
+export function askAboutAllUnsaved(before: string): Promise<boolean> {
+  return askAboutUnsaved(useTabStore.getState().tabs.filter((t) => t.isDirty), before)
+}
+
+/** Close a tab. Returns false when the user kept it open. */
+export async function closeTabById(tabId: string): Promise<boolean> {
+  const tab = useTabStore.getState().tabs.find((t) => t.id === tabId)
+  if (!tab) return true
+  if (tab.isDirty && !(await askAboutUnsaved([tab], 'when you close it'))) return false
+  // Clean up the format state first, then close the tab.
+  getHandler(tab.format)?.cleanup?.(tabId)
+  useFormatStore.getState().clearFormatState(tabId)
+  useTabStore.getState().closeTab(tabId)
+  return true
+}
+
+export function closeActiveTab(): void {
+  const { activeTabId } = useTabStore.getState()
+  if (activeTabId) void closeTabById(activeTabId)
 }

@@ -8,6 +8,7 @@
 //
 // Pipeline order (each step depends on the prior):
 //   1. sanitizePdf          — strip JS / OCG / encryption / actions
+//  1b. keepPlainBookmarks   — keep bookmarks; drop actions they may not have
 //   2. embedMissingFonts    — Standard-14 substitution; flag the rest
 //   3. flattenTransparency  — A-1B only (per-page raster fallback)
 //   4. addOutputIntent      — embed sRGB ICC + /OutputIntents dict
@@ -22,11 +23,13 @@ import { invoke } from '@tauri-apps/api/core'
 import { sanitizePdf, readMetadata } from './pdfOps'
 import { buildPdfAXmp, type PdfAProfile, type PdfMetadata } from './pdfAXmp'
 import { validatePdfA } from './pdfAValidation'
+import { cleanImagesForPdfA } from './pdfAImages'
 import {
   parseContentStream, serializeContentStream, getPageContentBytes,
   replacePageContents, type ContentStreamOp, type PdfString as CSPdfString,
   type TJArrayElement,
 } from './contentStreamParser'
+import pako from 'pako'
 
 export interface ConvertOptions {
   profile: 'A-1B' | 'A-2B' | 'A-3B'
@@ -124,11 +127,24 @@ export async function convertToPdfA(
       stripHiddenLayers: true,
       stripMetadata: false, // we'll rewrite later
       stripXmp: true, // we'll rewrite later
+      stripOutlines: false, // PDF/A has bookmarks, and they may use names
+      stripNamedDestinations: false,
     })
     steps.push({ name: 'sanitize', status: 'done' })
   } catch (e) {
     steps.push({ name: 'sanitize', status: 'failed', detail: String(e) })
     throw new Error(`sanitize failed: ${e}`)
+  }
+
+  // ── Step 1b: bookmarks ────────────────────────────────────────────
+  const bookmarks = await keepPlainBookmarks(work)
+  work = bookmarks.bytes
+  if (bookmarks.disarmed > 0) {
+    const detail = `${bookmarks.disarmed} bookmark(s) did more than go to a place, which PDF/A does not allow. They are still there, but clicking them does nothing now`
+    warnings.push(detail)
+    steps.push({ name: 'bookmarks', status: 'warning', detail })
+  } else if (bookmarks.count > 0) {
+    steps.push({ name: 'bookmarks', status: 'done', detail: `Kept ${bookmarks.count} bookmark(s)` })
   }
 
   // ── Step 2: font embedding audit + fix ────────────────────────────
@@ -202,12 +218,24 @@ export async function convertToPdfA(
     const flatResult = await flattenTransparencyA1(work)
     work = flatResult.bytes
     if (flatResult.flattenedPages > 0) {
-      const detail = `Rasterized ${flatResult.flattenedPages} page(s) at 200dpi (text on those pages becomes non-selectable)`
+      const detail = `Made everything solid on ${flatResult.flattenedPages} page(s), because PDF/A-1 has no transparency. Check that see-through shapes still look right`
       warnings.push(detail)
       steps.push({ name: 'flattenTransparency', status: 'warning', detail })
     } else {
       steps.push({ name: 'flattenTransparency', status: 'skipped', detail: 'No transparency detected' })
     }
+  }
+
+  // ── Step 3b: pictures ─────────────────────────────────────────────
+  const pictures = await cleanImagesForPdfA(work, profile === 'A-1B')
+  work = pictures.bytes
+  if (pictures.blended > 0) {
+    steps.push({ name: 'pictures', status: 'done', detail: `${pictures.blended} see-through picture(s) now have a white background` })
+  }
+  if (pictures.left > 0) {
+    const detail = `${pictures.left} picture(s) keep see-through parts, which PDF/A-1 does not allow. Convert to PDF/A-2b instead`
+    warnings.push(detail)
+    steps.push({ name: 'pictures', status: 'warning', detail })
   }
 
   // ── Step 4: output intent (sRGB ICC) ──────────────────────────────
@@ -281,6 +309,46 @@ export async function convertToPdfA(
 // ─────────────────────────────────────────────────────────────────────
 // Step implementations below
 // ─────────────────────────────────────────────────────────────────────
+
+const ALLOWED_ACTIONS = new Set(['/GoTo', '/GoToR', '/URI', '/Thread'])
+const ALLOWED_NAMED = new Set(['/NextPage', '/PrevPage', '/FirstPage', '/LastPage'])
+
+/** Keeps the bookmarks and takes away what PDF/A does not let one do, such as
+ *  running a script or starting a program. */
+async function keepPlainBookmarks(
+  bytes: Uint8Array,
+): Promise<{ bytes: Uint8Array; count: number; disarmed: number }> {
+  const doc = await PDFDocument.load(bytes)
+  const name = (s: string) => PDFName.of(s)
+  const dictAt = (dict: PDFDict, key: string): PDFDict | null => {
+    const value = doc.context.lookup(dict.get(name(key)))
+    return value instanceof PDFDict ? value : null
+  }
+  const isAllowed = (action: PDFDict): boolean => {
+    const kind = doc.context.lookup(action.get(name('S')))?.toString() ?? ''
+    if (action.get(name('Next'))) return false
+    return ALLOWED_ACTIONS.has(kind) ||
+      (kind === '/Named' && ALLOWED_NAMED.has(doc.context.lookup(action.get(name('N')))?.toString() ?? ''))
+  }
+  let count = 0
+  let disarmed = 0
+  const seen = new Set<PDFDict>()
+  const root = dictAt(doc.catalog, 'Outlines')
+  const open = root ? [dictAt(root, 'First')] : []
+  while (open.length > 0) {
+    const item = open.pop()
+    if (!item || seen.has(item)) continue
+    seen.add(item)
+    count++
+    const action = dictAt(item, 'A')
+    if (action && !isAllowed(action)) {
+      item.delete(name('A'))
+      disarmed++
+    }
+    open.push(dictAt(item, 'Next'), dictAt(item, 'First'))
+  }
+  return { bytes: disarmed > 0 ? await doc.save() : bytes, count, disarmed }
+}
 
 interface FontEmbedResult {
   bytes: Uint8Array
@@ -456,17 +524,17 @@ async function embedMissingFonts(
   // We mutate per-page Resources/Font dicts, so collect first then mutate.
   type FontSlot =
     | { kind: 'std'; fontsDict: PDFDict; key: PDFName; psName: string }
-    | { kind: 'cid'; fontsDict: PDFDict; key: PDFName; baseFont: string; toUnicodeBytes: Uint8Array }
+    | { kind: 'cid'; fontsDict: PDFDict; key: PDFName; baseFont: string; source: PDFDict; toUnicodeBytes: Uint8Array }
   const slotsToFix: FontSlot[] = []
-  const seenRefs = new Set<string>() // dedupe identical font refs across pages
+  // Pages can share one font but list it in lists of their own, and every list
+  // has to be changed. So this remembers the lists, not the fonts.
+  const seenLists = new Set<PDFDict>()
+  const reportUnfixed = (what: string) => { if (!unfixed.includes(what)) unfixed.push(what) }
 
   const visitFontDict = (fontsDict: PDFDict | undefined, allowCidSubstitution = true) => {
-    if (!fontsDict) return
+    if (!fontsDict || seenLists.has(fontsDict)) return
+    seenLists.add(fontsDict)
     for (const [key, ref] of fontsDict.entries()) {
-      const refKey = `${ref.toString()}:${key.toString()}`
-      if (seenRefs.has(refKey)) continue
-      seenRefs.add(refKey)
-
       const font = doc.context.lookup(ref) as PDFDict | undefined
       if (!font) continue
 
@@ -519,14 +587,14 @@ async function embedMissingFonts(
         // would be substituted but its content never re-encoded — garbage
         // GIDs + no /ToUnicode. Don't substitute those; record honestly.
         if (!allowCidSubstitution) {
-          unfixed.push(`${baseFont} (bare CID font inside a form XObject - CJK substitution is page-level only this session)`)
+          reportUnfixed(`${baseFont} (bare CID font inside a form XObject - CJK substitution is page-level only this session)`)
           continue
         }
         const toUnicodeBytes = readToUnicodeBytes(font)
         if (toUnicodeBytes) {
-          slotsToFix.push({ kind: 'cid', fontsDict, key, baseFont, toUnicodeBytes })
+          slotsToFix.push({ kind: 'cid', fontsDict, key, baseFont, source: font, toUnicodeBytes })
         } else {
-          unfixed.push(`${baseFont} (bare CID font, no embedded program and no /ToUnicode to recover text)`)
+          reportUnfixed(`${baseFont} (bare CID font, no embedded program and no /ToUnicode to recover text)`)
         }
         continue
       }
@@ -542,7 +610,7 @@ async function embedMissingFonts(
         const alias = SYSTEM_FONT_ALIASES.get(psName)!
         slotsToFix.push({ kind: 'std', fontsDict, key, psName: alias })
       } else {
-        unfixed.push(`${baseFont} (no FontDescriptor)`)
+        reportUnfixed(`${baseFont} (no FontDescriptor)`)
       }
     }
   }
@@ -558,20 +626,10 @@ async function embedMissingFonts(
     const fonts = fontsRef ? (doc.context.lookup(fontsRef) as PDFDict | undefined) : undefined
     visitFontDict(fonts)
 
-    // Walk form XObjects (a common veraPDF-catch spot).
-    const xObjRef = resDict.get(PDFName.of('XObject'))
-    const xObj = xObjRef ? (doc.context.lookup(xObjRef) as PDFDict | undefined) : undefined
-    if (xObj) {
-      for (const [, xRef] of xObj.entries()) {
-        const x = doc.context.lookup(xRef) as PDFDict | undefined
-        if (!x) continue
-        const xResRef = x.get(PDFName.of('Resources'))
-        const xRes = xResRef ? (doc.context.lookup(xResRef) as PDFDict | undefined) : undefined
-        if (!xRes) continue
-        const xFontsRef = xRes.get(PDFName.of('Font'))
-        const xFonts = xFontsRef ? (doc.context.lookup(xFontsRef) as PDFDict | undefined) : undefined
-        visitFontDict(xFonts, false) // CID re-encode is page-level only; don't substitute XObject CID fonts
-      }
+    // Form XObjects carry fonts of their own, at any depth.
+    for (const form of formsUnder(doc.context, resDict)) {
+      const xFonts = lookupDict(doc.context, lookupDict(doc.context, form.dict, 'Resources'), 'Font')
+      visitFontDict(xFonts, false) // CID re-encode is page-level only; don't substitute XObject CID fonts
     }
   }
 
@@ -579,12 +637,20 @@ async function embedMissingFonts(
   // Track which PS names actually got substituted vs missing-on-system.
   const failedPsNames = new Set<string>()
   let cjkUnavailableReported = false
+  // The CJK font is about 7 MB, so one source font gets one copy of it however
+  // many pages list that font.
+  const cjkEmbedded = new Map<PDFDict, PDFRef>()
   for (const slot of slotsToFix) {
     if (slot.kind === 'cid') {
       // Bare CID font → embed the bundled CJK substitute as a fresh
       // Identity-H CIDFontType2. We re-encode its content stream + write
       // /ToUnicode later (rewriteCidSubstitutedText), using the source
       // /ToUnicode captured here.
+      const already = cjkEmbedded.get(slot.source)
+      if (already) {
+        slot.fontsDict.set(slot.key, already)
+        continue
+      }
       const notoBytes = await getCjkSubstitute(slot.baseFont)
       if (!notoBytes) {
         if (!cjkUnavailableReported) {
@@ -605,6 +671,7 @@ async function embedMissingFonts(
         continue
       }
       slot.fontsDict.set(slot.key, embedded.ref)
+      cjkEmbedded.set(slot.source, embedded.ref)
       const codeToUnicode = parseToUnicodeCMap(slot.toUnicodeBytes)
       cidSubstitutes.set(refKeyFromRef(embedded.ref), { notoBytes, codeToUnicode })
       cjkSubstituted.push({ requested: slot.baseFont, substitute: 'Noto Sans SC' })
@@ -648,6 +715,28 @@ async function embedMissingFonts(
   // reachability-agnostic, and clears the only rule the orphan trips.
 
   return { bytes: new Uint8Array(await doc.save()), fixed, unfixed, substitutes, cidSubstitutes, cjkSubstituted }
+}
+
+function lookupDict(ctx: PDFDocument['context'], parent: PDFDict | undefined, key: string): PDFDict | undefined {
+  const value = ctx.lookup(parent?.get(PDFName.of(key)))
+  return value instanceof PDFDict ? value : undefined
+}
+
+/** Every form XObject drawn from these resources, nested ones included.
+ *  Pictures sit in the same list: they are streams too, but hold no fonts. */
+function formsUnder(
+  ctx: PDFDocument['context'],
+  resources: PDFDict | undefined,
+  seen = new Set<PDFRawStream>(),
+): Set<PDFRawStream> {
+  for (const [, ref] of lookupDict(ctx, resources, 'XObject')?.entries() ?? []) {
+    const form = ctx.lookup(ref)
+    if (!(form instanceof PDFRawStream) || seen.has(form)) continue
+    if (form.dict.get(PDFName.of('Subtype'))?.toString() !== '/Form') continue
+    seen.add(form)
+    formsUnder(ctx, lookupDict(ctx, form.dict, 'Resources'), seen)
+  }
+  return seen
 }
 
 /** Stable string key for a PDFRef — e.g. "15 0 R". Used because
@@ -701,84 +790,79 @@ async function rewriteSubstitutedTextEncoding(
   }
   if (ttfByRefKey.size === 0) return bytes
 
+  /** Which font names in these resources are substitutes. Others stay as they
+   *  are. Substitutes are always indirect objects. */
+  const substitutesIn = (resources: PDFDict | undefined) => {
+    const found = new Map<string, FontKit>()
+    for (const [key, ref] of lookupDict(ctx, resources, 'Font')?.entries() ?? []) {
+      const ttf = ref instanceof PDFRef ? ttfByRefKey.get(refKeyFromRef(ref)) : undefined
+      if (ttf) found.set(key.toString().replace(/^\//, ''), ttf)
+    }
+    return found
+  }
+
+  const formsDone = new Set<PDFRawStream>()
   for (let pageIdx = 0; pageIdx < doc.getPageCount(); pageIdx++) {
-    const page = doc.getPage(pageIdx)
+    const resources = lookupDict(ctx, doc.getPage(pageIdx).node, 'Resources')
+    const pageSubstitutes = substitutesIn(resources)
 
-    // Build font-key → FontKit map for this page's substituted fonts.
-    // Example: { F1: <ttf>, F2: <ttf> } when /F1 and /F2 point at our
-    // substitutes. Other keys are not substituted — leave them alone.
-    const resourcesRef = page.node.get(PDFName.of('Resources'))
-    const resources = resourcesRef ? ctx.lookup(resourcesRef) : null
-    if (!(resources instanceof PDFDict)) continue
-    const fontsRef = resources.get(PDFName.of('Font'))
-    const fontsDict = fontsRef ? ctx.lookup(fontsRef) : null
-    if (!(fontsDict instanceof PDFDict)) continue
+    const content = pageSubstitutes.size > 0 ? getPageContentBytes(doc, pageIdx) : null
+    const rewritten = content && content.bytes.length > 0 ? reencodeText(content.bytes, pageSubstitutes) : null
+    if (rewritten) replacePageContents(doc, pageIdx, rewritten)
 
-    const pageSubstitutes = new Map<string, FontKit>()
-    for (const [key, refOrDict] of fontsDict.entries()) {
-      // fontsDict entries are usually refs. Resolve to get the final Font dict.
-      let fontRefKey: string | null = null
-      if (refOrDict instanceof PDFRef) {
-        fontRefKey = refKeyFromRef(refOrDict)
-      } else {
-        // Inline dict — no ref. Skip (substitutes are always indirect).
-        continue
-      }
-      const ttf = ttfByRefKey.get(fontRefKey)
-      if (ttf) pageSubstitutes.set(key.toString().replace(/^\//, ''), ttf)
-    }
-    if (pageSubstitutes.size === 0) continue
-
-    const contentInfo = getPageContentBytes(doc, pageIdx)
-    if (!contentInfo || contentInfo.bytes.length === 0) continue
-    const contentBytes = contentInfo.bytes
-
-    const parsed = parseContentStream(contentBytes)
-    let activeFontKey: string | null = null
-    let rewroteAny = false
-
-    for (let opIdx = 0; opIdx < parsed.operators.length; opIdx++) {
-      const op = parsed.operators[opIdx]
-      if (op.operator === 'Tf') {
-        // args: [/FontKey, size]
-        const nameArg = op.args[0] as string
-        activeFontKey = typeof nameArg === 'string' ? nameArg.replace(/^\//, '') : null
-        continue
-      }
-      if (!activeFontKey) continue
-      const ttf = pageSubstitutes.get(activeFontKey)
-      if (!ttf) continue
-
-      if (op.operator === 'Tj' || op.operator === "'") {
-        const str = op.args[0] as CSPdfString
-        const newStr = reencodeString(str, ttf)
-        replaceTextOp(op, newStr, op.operator)
-        rewroteAny = true
-      } else if (op.operator === '"') {
-        // aw ac string " — args: [aw, ac, string]
-        const str = op.args[2] as CSPdfString
-        const newStr = reencodeString(str, ttf)
-        const aw = op.args[0] as number
-        const ac = op.args[1] as number
-        replaceQuotationOp(op, aw, ac, newStr)
-        rewroteAny = true
-      } else if (op.operator === 'TJ') {
-        const arr = op.args[0] as TJArrayElement[]
-        const newArr: TJArrayElement[] = arr.map(el => el.kind === 'string'
-          ? { kind: 'string', value: reencodeString(el.value, ttf) }
-          : el)
-        replaceTJOp(op, newArr)
-        rewroteAny = true
-      }
-    }
-
-    if (rewroteAny) {
-      const rewritten = serializeContentStream(parsed.operators, contentBytes)
-      replacePageContents(doc, pageIdx, rewritten)
+    for (const form of formsUnder(ctx, resources)) {
+      if (formsDone.has(form)) continue
+      formsDone.add(form)
+      const own = lookupDict(ctx, form.dict, 'Resources')
+      const formSubstitutes = own ? substitutesIn(own) : pageSubstitutes
+      if (formSubstitutes.size === 0) continue
+      const text = reencodeText(decodePDFRawStream(form).decode(), formSubstitutes)
+      if (!text) continue
+      ;(form as unknown as { contents: Uint8Array }).contents = pako.deflate(text)
+      form.dict.set(PDFName.of('Filter'), PDFName.of('FlateDecode'))
+      form.dict.delete(PDFName.of('DecodeParms'))
     }
   }
 
   return new Uint8Array(await doc.save({ useObjectStreams: false }))
+}
+
+/** Rewrite the text drawn with substituted fonts. Null when there is none. */
+function reencodeText(
+  contentBytes: Uint8Array,
+  substitutes: Map<string, { glyphForCodePoint: (cp: number) => { id: number } | null }>,
+): Uint8Array | null {
+  const parsed = parseContentStream(contentBytes)
+  let activeFontKey: string | null = null
+  let rewroteAny = false
+
+  for (const op of parsed.operators) {
+    if (op.operator === 'Tf') {
+      // args: [/FontKey, size]
+      const nameArg = op.args[0] as string
+      activeFontKey = typeof nameArg === 'string' ? nameArg.replace(/^\//, '') : null
+      continue
+    }
+    if (!activeFontKey) continue
+    const ttf = substitutes.get(activeFontKey)
+    if (!ttf) continue
+
+    if (op.operator === 'Tj' || op.operator === "'") {
+      replaceTextOp(op, reencodeString(op.args[0] as CSPdfString, ttf), op.operator)
+      rewroteAny = true
+    } else if (op.operator === '"') {
+      // aw ac string " — args: [aw, ac, string]
+      replaceQuotationOp(op, op.args[0] as number, op.args[1] as number, reencodeString(op.args[2] as CSPdfString, ttf))
+      rewroteAny = true
+    } else if (op.operator === 'TJ') {
+      const arr = op.args[0] as TJArrayElement[]
+      replaceTJOp(op, arr.map((el): TJArrayElement => el.kind === 'string'
+        ? { kind: 'string', value: reencodeString(el.value, ttf) }
+        : el))
+      rewroteAny = true
+    }
+  }
+  return rewroteAny ? serializeContentStream(parsed.operators, contentBytes) : null
 }
 
 /** Re-encode a byte string from 1-byte WinAnsi to 2-byte Identity-H GIDs. */

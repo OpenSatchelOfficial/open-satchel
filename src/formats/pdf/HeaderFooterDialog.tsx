@@ -20,7 +20,11 @@ const defaultConfig: HeaderFooterConfig = {
 }
 
 export default function HeaderFooterDialog({ tabId, onClose }: Props) {
-  const existing = useFormatStore.getState().getFormatState<PdfFormatState>(tabId)?.headerFooter
+  // Prefill from a pending (not-yet-saved) config, else from the config
+  // last baked by a committing save (`_appliedHeaderFooter`); the live
+  // `headerFooter` is stripped on commit so it can't re-bake every save.
+  const fmtState = useFormatStore.getState().getFormatState<PdfFormatState>(tabId)
+  const existing = fmtState?.headerFooter ?? fmtState?._appliedHeaderFooter
   const [config, setConfig] = useState<HeaderFooterConfig>(existing ?? defaultConfig)
   const lastFocusedRef = useRef<HTMLInputElement | null>(null)
 

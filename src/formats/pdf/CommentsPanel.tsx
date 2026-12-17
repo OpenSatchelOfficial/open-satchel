@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { useFormatStore } from '../../stores/formatStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useTabStore } from '../../stores/tabStore'
+import { placeOfShownPage } from './shownPage'
 import type { PdfFormatState } from './index'
 import { listComments, groupIntoThreads, generateCommentsSummaryPdf, exportCommentsAsCsv, exportCommentsAsRtf, exportCommentsAsJson, type Comment } from '../../services/pdfComments'
 import { exportCommentsAsXfdf, downloadXfdf, importXfdfComments } from '../../services/pdfFdf'
@@ -153,8 +154,8 @@ export default function CommentsPanel({ tabId }: Props) {
   /** Update a comment's __status on the underlying Fabric object. */
   const setCommentStatus = (c: Comment, nextStatus: NonNullable<Comment['status']>) => {
     useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => {
-      const pages = prev.pages.map((p) => {
-        if (p.pageIndex !== c.pageIndex && !((prev.pages.filter((pp) => !pp.deleted)[c.pageIndex]?.pageIndex === p.pageIndex))) return p
+      const pages = prev.pages.map((p, place) => {
+        if (place !== placeOfShownPage(prev.pages, c.pageIndex)) return p
         const fj = p.fabricJSON as { objects?: Array<Record<string, unknown>> } | null
         if (!fj?.objects) return p
         const nextObjs = fj.objects.map((obj, idx) => {
@@ -170,8 +171,8 @@ export default function CommentsPanel({ tabId }: Props) {
 
   const updateCommentBody = (c: Comment, body: string) => {
     useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => {
-      const pages = prev.pages.map((p) => {
-        if (p.pageIndex !== c.pageIndex && !((prev.pages.filter((pp) => !pp.deleted)[c.pageIndex]?.pageIndex === p.pageIndex))) return p
+      const pages = prev.pages.map((p, place) => {
+        if (place !== placeOfShownPage(prev.pages, c.pageIndex)) return p
         const fj = p.fabricJSON as { objects?: Array<Record<string, unknown>> } | null
         if (!fj?.objects) return p
         const nextObjs = fj.objects.map((obj, idx) => {
@@ -230,11 +231,8 @@ export default function CommentsPanel({ tabId }: Props) {
       status: 'open' as NonNullable<Comment['status']>,
     }
     useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => {
-      const visible = prev.pages.filter((p) => !p.deleted)
-      const actualPage = visible[root.pageIndex]
-      if (!actualPage) return prev
-      const pages = prev.pages.map((p) => {
-        if (p.pageIndex !== actualPage.pageIndex) return p
+      const pages = prev.pages.map((p, place) => {
+        if (place !== placeOfShownPage(prev.pages, root.pageIndex)) return p
         const fj = (p.fabricJSON as { version?: string; objects?: Array<Record<string, unknown>> } | null) ?? { version: '6.4.0', objects: [] }
         const nextObjs = (fj.objects ?? []).map((obj, idx) => {
           if (idx !== root.objectIndex) return obj
@@ -250,6 +248,7 @@ export default function CommentsPanel({ tabId }: Props) {
     setReplyText('')
   }
 
+  const placeOf = (c: Comment) => `${c.pageIndex}/${c.objectIndex}`
   const authors = [...new Set(all.map((c) => c.author))]
 
   return (
@@ -300,7 +299,7 @@ export default function CommentsPanel({ tabId }: Props) {
           </div>
         ) : (
           threads.map((t, i) => (
-            <div key={t.root.id} data-testid={`cmt-thread-${i}`}
+            <div key={placeOf(t.root)} data-testid={`cmt-thread-${i}`}
               style={{
                 padding: 6, borderRadius: 3,
                 background: 'var(--bg-surface)', border: '1px solid var(--border)',
@@ -372,7 +371,7 @@ export default function CommentsPanel({ tabId }: Props) {
                   ))}
                 </div>
               )}
-              {replyingTo === t.root.id ? (
+              {replyingTo === placeOf(t.root) ? (
                 <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 3 }}>
                   <textarea
                     data-testid={`cmt-reply-input-${i}`}
@@ -396,7 +395,7 @@ export default function CommentsPanel({ tabId }: Props) {
               ) : (
                 <button
                   data-testid={`cmt-reply-btn-${i}`}
-                  onClick={() => { setReplyingTo(t.root.id); setReplyText('') }}
+                  onClick={() => { setReplyingTo(placeOf(t.root)); setReplyText('') }}
                   style={{ marginTop: 3, padding: '2px 6px', fontSize: 9, background: 'transparent', border: '1px solid var(--border)', color: 'var(--text-secondary)', borderRadius: 2, cursor: 'pointer', alignSelf: 'flex-start' }}>
                   Reply
                 </button>

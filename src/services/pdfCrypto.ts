@@ -26,6 +26,7 @@
 import { PDFDocument, PDFDict, PDFName, PDFNumber } from 'pdf-lib'
 import { getZga } from './zgaLoader'
 import { upgradeR5ToR6 } from './pdfCryptoR6'
+import { normalizePassword, passwordForZga } from './pdfPasswordBytes'
 
 export type EncryptionAlgorithm = 'RC4_40' | 'RC4_128' | 'AES_128' | 'AES_256'
 
@@ -108,10 +109,12 @@ export async function encryptPdf(bytes: Uint8Array, opts: EncryptOptions): Promi
     throw new Error(`Unknown encryption algorithm: ${modeName}`)
   }
 
+  const encoded = (password: string | undefined) =>
+    password ? passwordForZga(password, modeName === 'AES_256') : undefined
   const encOpt = {
     mode,
-    userpwd: opts.userPassword || undefined,
-    ownerpwd: opts.ownerPassword || opts.userPassword || undefined,
+    userpwd: encoded(opts.userPassword),
+    ownerpwd: encoded(opts.ownerPassword || opts.userPassword),
     permissions: flagsToPermissionStrings(opts.permissions),
   }
 
@@ -246,9 +249,14 @@ export async function removeEncryption(
   // don't have tauri's IPC layer. Other services in this folder use
   // the same pattern (see pdfReflow, pdfImageEdits).
   const { invoke } = await import('@tauri-apps/api/core')
-  const decrypted = await invoke<number[]>('pdf_decrypt_bytes', {
-    bytes: Array.from(bytes),
-    password,
-  })
-  return new Uint8Array(decrypted)
+  const open = async (pw: string) =>
+    new Uint8Array(await invoke<number[]>('pdf_decrypt_bytes', { bytes: Array.from(bytes), password: pw }))
+  try {
+    return await open(password)
+  } catch (err) {
+    // The same password can be typed as other characters that look the same.
+    const other = normalizePassword(password)
+    if (other === password) throw err
+    return await open(other)
+  }
 }

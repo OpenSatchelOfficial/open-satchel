@@ -35,7 +35,9 @@
 //! end-to-end with mask-only overlays as proof of life.
 
 use crate::error::AppError;
+use crate::pdf_engine::text_rewrite::{decompress_stream, ops_contain_inline_image};
 use crate::Result;
+use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -128,14 +130,40 @@ pub fn write_incremental(
                 ))
             })?;
 
+            let original_page_dict = doc
+                .get_dictionary(page_id)
+                .map_err(|e| AppError::Pdf(format!("read page dict {}: {e}", page_id.0)))?;
+
+            // Some programs, Chrome among them, leave the page scaled or
+            // flipped at the end of its content. Anything added after that
+            // would land in the wrong place, so save the clean state in front
+            // of the content and go back to it before the overlay.
+            let restores = restores_before_overlay(original_page_dict, &doc);
+            let mut overlay_stream = b"Q\n".repeat(restores);
+            overlay_stream.extend_from_slice(&patch.overlay_stream);
+            let save_state = if restores > 0 {
+                let obj_num = next_new_id;
+                next_new_id += 1;
+                let offset = out.len();
+                emit_stream_object(&mut out, obj_num, SAVE_STATE);
+                emitted.push(EmittedObject {
+                    obj_num,
+                    generation: 0,
+                    offset,
+                });
+                Some((obj_num, 0))
+            } else {
+                None
+            };
+
             // 1. Emit the overlay content-stream as a new indirect object.
             let overlay_obj_num = next_new_id;
             next_new_id += 1;
             let overlay_offset = out.len();
             if patch.compress_overlay {
-                emit_flate_stream_object(&mut out, overlay_obj_num, &patch.overlay_stream)?;
+                emit_flate_stream_object(&mut out, overlay_obj_num, &overlay_stream)?;
             } else {
-                emit_stream_object(&mut out, overlay_obj_num, &patch.overlay_stream);
+                emit_stream_object(&mut out, overlay_obj_num, &overlay_stream);
             }
             emitted.push(EmittedObject {
                 obj_num: overlay_obj_num,
@@ -204,37 +232,23 @@ pub fn write_incremental(
                     patch.inject_embedded_fonts.iter().collect();
                 entries.sort_by(|a, b| a.0.cmp(b.0));
                 for (resource_name, payload) in entries {
-                    match emit_embedded_font_chain(&mut out, &mut next_new_id, payload) {
-                        Ok((type0_ref, mut new_emitted)) => {
-                            emitted.append(&mut new_emitted);
-                            font_refs.push((resource_name.to_string(), type0_ref));
-                        }
-                        Err(e) => {
-                            // Failed to parse the TTF or build the
-                            // descriptor — skip the embed. The overlay
-                            // text for this resource will fall back to
-                            // a missing-font glyph block, but the page
-                            // structure stays valid. (Frontend should
-                            // catch this earlier via `font_subset`'s
-                            // ttf-parser validation, so reaching this
-                            // branch is unusual.)
-                            eprintln!(
-                                "[engine-bake] embedded-font emit failed for {}: {}",
-                                resource_name, e
-                            );
-                        }
-                    }
+                    let (type0_ref, mut new_emitted) =
+                        emit_embedded_font_chain(&mut out, &mut next_new_id, payload)?;
+                    emitted.append(&mut new_emitted);
+                    font_refs.push((resource_name.to_string(), type0_ref));
                 }
             }
+            font_refs.extend(patch.shared_fonts.iter().map(|(name, id)| (name.clone(), *id)));
 
             // 3. Re-emit the page dictionary at its original object
             //    number. Always appends overlay to /Contents; if any
             //    fonts were injected, also merges them into /Resources.
-            let original_page_dict = doc
-                .get_dictionary(page_id)
-                .map_err(|e| AppError::Pdf(format!("read page dict {}: {e}", page_id.0)))?;
-            let mut patched_page_dict =
-                clone_with_appended_contents(original_page_dict, (overlay_obj_num, 0));
+            let mut patched_page_dict = clone_with_appended_contents(
+                original_page_dict,
+                &doc,
+                save_state,
+                (overlay_obj_num, 0),
+            );
             for (font_name, font_ref) in &font_refs {
                 patched_page_dict = merge_font_into_resources(
                     patched_page_dict,
@@ -411,6 +425,58 @@ pub fn write_incremental_rewrite(
         });
     }
 
+    finish_incremental(out, emitted, doc, prev_xref_offset, original_bytes.len())
+}
+
+/// Like [`write_incremental_rewrite`], for whole objects: existing ones that
+/// change and new ones with numbers after the last one in the file.
+pub fn write_incremental_objects(
+    original_bytes: &[u8],
+    doc: &Document,
+    objects: &[(ObjectId, Object)],
+) -> Result<Vec<u8>> {
+    let prev_xref_offset = find_last_startxref_value(original_bytes)
+        .ok_or_else(|| AppError::Pdf("original has no startxref".into()))?;
+    let mut out = original_bytes.to_vec();
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    let mut emitted: Vec<EmittedObject> = Vec::new();
+    for (id, object) in objects {
+        emitted.push(EmittedObject { obj_num: id.0, generation: id.1, offset: out.len() });
+        match object {
+            // Font files say how they are packed and how long they are.
+            Object::Stream(stream) if !stream.dict.is_empty() => {
+                let mut dict = stream.dict.clone();
+                dict.set("Length", stream.content.len() as i64);
+                let mut head = format!("{} {} obj\n", id.0, id.1);
+                write_pdf_object(&Object::Dictionary(dict), &mut head);
+                out.extend_from_slice(head.as_bytes());
+                out.extend_from_slice(b"\nstream\n");
+                out.extend_from_slice(&stream.content);
+                out.extend_from_slice(b"\nendstream\nendobj\n");
+            }
+            Object::Stream(stream) => emit_flate_stream_object(&mut out, id.0, &stream.content)?,
+            Object::Dictionary(dict) => emit_dict_object(&mut out, id.0, id.1, dict),
+            other => {
+                let mut text = format!("{} {} obj\n", id.0, id.1);
+                write_pdf_object(other, &mut text);
+                out.extend_from_slice(text.as_bytes());
+                out.extend_from_slice(b"\nendobj\n");
+            }
+        }
+    }
+    finish_incremental(out, emitted, doc, prev_xref_offset, original_bytes.len()).map(|(out, _)| out)
+}
+
+/// The xref and trailer at the end of an incremental update.
+fn finish_incremental(
+    mut out: Vec<u8>,
+    mut emitted: Vec<EmittedObject>,
+    doc: &Document,
+    prev_xref_offset: usize,
+    original_len: usize,
+) -> Result<(Vec<u8>, WriteSummary)> {
     // Xref + trailer. Subsections are the free-list head + grouped
     // contiguous runs of the rewritten objects.
     let new_xref_offset = out.len();
@@ -434,8 +500,8 @@ pub fn write_incremental_rewrite(
     }
 
     out.extend_from_slice(b"trailer\n<<\n");
-    // /Size unchanged — we're only superseding existing objects.
-    let size = trailer_i64(&doc.trailer, b"Size").unwrap_or(0);
+    let listed = trailer_i64(&doc.trailer, b"Size").unwrap_or(0);
+    let size = emitted.iter().map(|e| i64::from(e.obj_num) + 1).fold(listed, i64::max);
     out.extend_from_slice(format!("  /Size {}\n", size).as_bytes());
     out.extend_from_slice(format!("  /Prev {}\n", prev_xref_offset).as_bytes());
     if let Ok(root) = doc.trailer.get(b"Root") {
@@ -469,7 +535,7 @@ pub fn write_incremental_rewrite(
 
     let summary = WriteSummary {
         total_bytes: out.len(),
-        appended_bytes: out.len() - original_bytes.len(),
+        appended_bytes: out.len() - original_len,
         new_xref_offset,
         previous_xref_offset: prev_xref_offset,
         new_objects_emitted: emitted.len(),
@@ -1413,24 +1479,96 @@ fn inherited_resources(doc: &Document, page_id: ObjectId) -> Option<Dictionary> 
 }
 
 /// Produce a copy of `page_dict` with the given overlay-stream
-/// reference appended to its `/Contents` value. Handles all three
-/// legal /Contents shapes: single reference, array of references,
+/// reference appended to its `/Contents` value. Handles all four
+/// legal /Contents shapes: single stream reference, direct array of
+/// references, an indirect reference whose TARGET is an array of
+/// stream refs (`/Contents 5 0 R` where `5 0 obj` is `[6 0 R 7 0 R]`),
 /// and missing (spec-legal for empty pages).
-fn clone_with_appended_contents(page_dict: &Dictionary, overlay_ref: (u32, u16)) -> Dictionary {
+///
+/// The ref-to-array shape is why `doc` is needed: appending the bare
+/// reference verbatim would nest an array inside the new /Contents
+/// array (`[5 0 R <overlay>]` where 5 0 R is itself an array). Viewers
+/// (pdfium, pdf.js) skip non-stream elements of a /Contents array, so
+/// the WHOLE original page content would stop rendering and only the
+/// overlay whiteout + replacement text would show. We deref and splice
+/// the resolved array's elements instead.
+fn clone_with_appended_contents(
+    page_dict: &Dictionary,
+    doc: &Document,
+    save_state: Option<(u32, u16)>,
+    overlay_ref: (u32, u16),
+) -> Dictionary {
+    let mut new_contents = content_stream_refs(page_dict, doc);
+    if let Some(id) = save_state {
+        new_contents.insert(0, Object::Reference(id));
+    }
+    new_contents.push(Object::Reference(overlay_ref));
     let mut new_dict = page_dict.clone();
-    let new_contents: Vec<Object> = match page_dict.get(b"Contents") {
-        Ok(Object::Reference(id)) => {
-            vec![Object::Reference(*id), Object::Reference(overlay_ref)]
-        }
-        Ok(Object::Array(arr)) => {
-            let mut v = arr.clone();
-            v.push(Object::Reference(overlay_ref));
-            v
-        }
-        _ => vec![Object::Reference(overlay_ref)],
-    };
     new_dict.set(b"Contents".to_vec(), Object::Array(new_contents));
     new_dict
+}
+
+/// The page's content streams, from any of the shapes above.
+fn content_stream_refs(page_dict: &Dictionary, doc: &Document) -> Vec<Object> {
+    match page_dict.get(b"Contents") {
+        Ok(Object::Reference(id)) => match doc.get_object(*id) {
+            // Indirect ref to an array of stream refs: splice the
+            // resolved elements so the overlay joins them at top level.
+            Ok(Object::Array(arr)) => arr.clone(),
+            // Indirect ref to a single content stream (or dangling).
+            _ => vec![Object::Reference(*id)],
+        },
+        Ok(Object::Array(arr)) => arr.clone(),
+        _ => Vec::new(),
+    }
+}
+
+const SAVE_STATE: &[u8] = b"q\n";
+
+/// How many `Q` bring back a clean page after its content, once there is a
+/// `q` in front of it. 0 when the content already cleans up after itself.
+fn restores_before_overlay(page_dict: &Dictionary, doc: &Document) -> usize {
+    let mut depth = 0usize;
+    let mut changed_at_top = false;
+    for (i, part) in content_stream_refs(page_dict, doc).iter().enumerate() {
+        let Ok(stream) = part
+            .as_reference()
+            .and_then(|id| doc.get_object(id))
+            .and_then(Object::as_stream)
+        else {
+            continue;
+        };
+        let Ok(bytes) = decompress_stream(stream) else {
+            return 0;
+        };
+        if i == 0 && bytes.as_slice() == SAVE_STATE {
+            return 0;
+        }
+        let Ok(content) = Content::decode(&bytes) else {
+            return 0;
+        };
+        // The parser stops at an inline image, so the rest is not known.
+        // One pair around the content does no harm when it was not needed.
+        if ops_contain_inline_image(&content.operations) {
+            return 1;
+        }
+        for op in &content.operations {
+            match op.operator.as_str() {
+                "q" => depth += 1,
+                "Q" if depth == 0 => return 0,
+                "Q" => depth -= 1,
+                "cm" | "W" | "W*" | "gs" | "Tc" | "Tw" | "Tz" | "Tr" | "Ts" if depth == 0 => {
+                    changed_at_top = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if depth > 0 || changed_at_top {
+        depth + 1
+    } else {
+        0
+    }
 }
 
 /// Pull an integer out of a trailer dict by key. Returns `None` if
@@ -1575,6 +1713,7 @@ fn write_pdf_object(obj: &Object, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::Stream;
 
     /// Minimal hand-crafted PDF for round-trip testing. Has a catalog,
     /// one blank page, and a real xref. Under 400 bytes so test-case
@@ -1662,6 +1801,73 @@ mod tests {
     }
 
     #[test]
+    fn appended_contents_splices_indirect_ref_to_array() {
+        // /Contents is an INDIRECT REFERENCE whose target is an array of
+        // stream refs (`/Contents 5 0 R` where `5 0 obj` = [s1 s2]) — a
+        // spec-legal fourth shape. Appending the ref verbatim would nest
+        // an array inside /Contents and blank the page in every viewer.
+        let mut doc = Document::with_version("1.7");
+        let s1 = doc.add_object(Stream::new(Dictionary::new(), b"BT (a) Tj ET".to_vec()));
+        let s2 = doc.add_object(Stream::new(Dictionary::new(), b"BT (b) Tj ET".to_vec()));
+        let arr_id = doc.add_object(Object::Array(vec![
+            Object::Reference(s1),
+            Object::Reference(s2),
+        ]));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Contents", Object::Reference(arr_id));
+
+        let overlay = (9999u32, 0u16);
+        let patched = clone_with_appended_contents(&page, &doc, None, overlay);
+        let contents = patched.get(b"Contents").unwrap().as_array().unwrap();
+        // Must be [s1, s2, overlay] — resolved + spliced, NOT
+        // [arr_id, overlay] (which nests an array).
+        assert_eq!(contents.len(), 3, "spliced elements + overlay: {contents:?}");
+        assert!(matches!(contents[0], Object::Reference(r) if r == s1));
+        assert!(matches!(contents[1], Object::Reference(r) if r == s2));
+        assert!(matches!(contents[2], Object::Reference(r) if r == overlay));
+    }
+
+    #[test]
+    fn overlay_starts_from_a_clean_page() {
+        let restores = |parts: &[&str]| {
+            let mut doc = Document::with_version("1.7");
+            let refs: Vec<Object> = parts
+                .iter()
+                .map(|part| {
+                    let stream = Stream::new(Dictionary::new(), part.as_bytes().to_vec());
+                    Object::Reference(doc.add_object(stream))
+                })
+                .collect();
+            let mut page = Dictionary::new();
+            page.set("Contents", Object::Array(refs));
+            restores_before_overlay(&page, &doc)
+        };
+        assert_eq!(restores(&["q 2 0 0 2 0 0 cm Q BT (a) Tj ET"]), 0);
+        // Chrome scales and flips the page and leaves it like that.
+        assert_eq!(restores(&[".24 0 0 -.24 0 792 cm\nq\nBT (a) Tj ET\nQ"]), 1);
+        assert_eq!(restores(&["q 0 0 9 9 re W n q", "BT (a) Tj ET Q"]), 2);
+        // After an edit it is clean, so the next one adds nothing more.
+        assert_eq!(restores(&["q\n", ".24 0 0 -.24 0 792 cm BT (a) Tj ET", "Q\nq Q"]), 0);
+    }
+
+    #[test]
+    fn appended_contents_keeps_single_stream_ref() {
+        // Regression: an indirect ref to a single content STREAM (not an
+        // array) must stay [stream_ref, overlay], unchanged from before.
+        let mut doc = Document::with_version("1.7");
+        let s1 = doc.add_object(Stream::new(Dictionary::new(), b"BT (a) Tj ET".to_vec()));
+        let mut page = Dictionary::new();
+        page.set("Contents", Object::Reference(s1));
+        let overlay = (9999u32, 0u16);
+        let patched = clone_with_appended_contents(&page, &doc, None, overlay);
+        let contents = patched.get(b"Contents").unwrap().as_array().unwrap();
+        assert_eq!(contents.len(), 2);
+        assert!(matches!(contents[0], Object::Reference(r) if r == s1));
+        assert!(matches!(contents[1], Object::Reference(r) if r == overlay));
+    }
+
+    #[test]
     fn roundtrip_parses_with_lopdf() {
         let pdf = minimal_pdf();
         let (out, _) = write_incremental(&pdf, &[]).expect("write succeeded");
@@ -1686,6 +1892,7 @@ mod tests {
             inject_helvetica_font_as: None,
             inject_standard14_fonts: Default::default(),
             inject_embedded_fonts: Default::default(),
+            shared_fonts: Default::default(),
             compress_overlay: false,
             removed_object_ids: vec![],
         };
@@ -1730,6 +1937,7 @@ mod tests {
             inject_helvetica_font_as: None,
             inject_standard14_fonts: Default::default(),
             inject_embedded_fonts: Default::default(),
+            shared_fonts: Default::default(),
             compress_overlay: false,
             removed_object_ids: vec![],
         };
@@ -1760,6 +1968,7 @@ mod tests {
             inject_helvetica_font_as: None,
             inject_standard14_fonts: Default::default(),
             inject_embedded_fonts: Default::default(),
+            shared_fonts: Default::default(),
             compress_overlay: false,
             removed_object_ids: vec![(5, 0)],
         };
@@ -1777,6 +1986,7 @@ mod tests {
             inject_helvetica_font_as: Some("Ovl0".into()),
             inject_standard14_fonts: Default::default(),
             inject_embedded_fonts: Default::default(),
+            shared_fonts: Default::default(),
             compress_overlay: false,
             removed_object_ids: vec![],
         };
@@ -1960,6 +2170,7 @@ startxref\n30\n%%EOF\n";
             inject_helvetica_font_as: None,
             inject_standard14_fonts: Default::default(),
             inject_embedded_fonts: Default::default(),
+            shared_fonts: Default::default(),
             compress_overlay: false,
             removed_object_ids: vec![],
         };
@@ -2275,6 +2486,7 @@ startxref\n30\n%%EOF\n";
             inject_helvetica_font_as: None,
             inject_standard14_fonts: Default::default(),
             inject_embedded_fonts: embedded,
+            shared_fonts: Default::default(),
             compress_overlay: false,
             removed_object_ids: vec![],
         };

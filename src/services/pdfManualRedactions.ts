@@ -260,7 +260,17 @@ function fabricRedactionObjectToRect(
    *  intrinsic user space (gauntlet RB-2). Defaults to 0. */
   rotation = 0,
 ): RedactionRect {
-  const z = zoom > 0 ? zoom : 1
+  // §9n: a redaction mark's left/top/width are "PDF-point x zoom" CSS px
+  // captured at the zoom it was DRAWN at, and they do NOT re-scale when
+  // the user later changes zoom. Dividing by the CURRENT UI zoom (the
+  // passed `zoom`) therefore mis-places the rect whenever zoom changed
+  // between drawing and saving - the burn lands in the wrong place, the
+  // secret survives (the page rasterizes), and the region-scoped verifier
+  // false-certifies. Prefer the draw-zoom stamped on the object at
+  // creation (FabricCanvas stampRedactionZoom); fall back to the passed
+  // zoom only for legacy marks drawn before this fix.
+  const drawZoom = (obj as { __redactionZoom?: number }).__redactionZoom
+  const z = typeof drawZoom === 'number' && drawZoom > 0 ? drawZoom : zoom > 0 ? zoom : 1
   const angle = Math.abs(finiteNumber(obj.angle, 0)) % 360
   if (angle > 0.01 && angle < 359.99) {
     throw new Error(
@@ -351,7 +361,6 @@ export function collectRedactionObstacleRects(
   pages: ManualRedactionPageState[],
   zoom: number,
 ): RedactionObstacleRect[] {
-  const z = zoom > 0 ? zoom : 1
   const out: RedactionObstacleRect[] = []
   for (const page of pages) {
     if (page.deleted) continue
@@ -359,6 +368,12 @@ export function collectRedactionObstacleRects(
       if (!isManualRedactionObject(obj)) continue
       const angle = Math.abs(finiteNumber(obj.angle, 0)) % 360
       if (angle > 0.01 && angle < 359.99) continue
+      // §9n: use the mark's draw-zoom (its coords never re-scale on a
+      // later zoom change), falling back to the passed zoom for legacy
+      // marks. Keeps the reflow obstacle aligned with where the mark
+      // actually is, matching fabricRedactionObjectToRect.
+      const drawZoom = (obj as { __redactionZoom?: number }).__redactionZoom
+      const z = typeof drawZoom === 'number' && drawZoom > 0 ? drawZoom : zoom > 0 ? zoom : 1
       const left = finiteNumber(obj.left, 0)
       const top = finiteNumber(obj.top, 0)
       const rawW = finiteNumber(obj.width, 0) * finiteNumber(obj.scaleX, 1)

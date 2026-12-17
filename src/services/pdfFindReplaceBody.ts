@@ -19,7 +19,15 @@
 // since the user explicitly triggers it.
 
 import type { PDFDocumentProxy } from 'pdfjs-dist'
-import type { ParagraphEdit } from './pdfParagraphEdits'
+import {
+  concatRuns,
+  isRedrawnInRuns,
+  replaceInRuns,
+  sourceLookOf,
+  type ParagraphEdit,
+  type StyledRun,
+} from './pdfParagraphEdits'
+import { growBoxForLongerText, growParagraphBboxForStyledText } from './pdfParagraphAutoGrow'
 import { clusterParagraphs, type ParagraphBox } from './pdfParagraphs'
 
 export interface BodyFindOpts {
@@ -103,6 +111,53 @@ export async function findInBodyText(
   return out
 }
 
+/** What `String.replace` puts in the place of one match. */
+function expandReplacement(match: RegExpMatchArray, replacement: string): string {
+  return replacement.replace(/\$(\$|&|\d{1,2})/g, (all, what: string) => {
+    if (what === '$') return '$'
+    if (what === '&') return match[0]
+    return Number(what) > 0 && Number(what) < match.length ? match[Number(what)] ?? '' : all
+  })
+}
+
+interface PageSize {
+  width: number
+  height: number
+}
+
+/** An unsaved edit after a word in it was replaced. Its box is measured again,
+ *  as it is while typing. */
+export function editWithText(
+  edit: ParagraphEdit,
+  newText: string,
+  runs: StyledRun[] | undefined,
+  paragraph: ParagraphBox | undefined,
+  pageSize?: PageSize,
+): ParagraphEdit {
+  const { wrapAtWidth: _, grownFrom, ...rest } = edit
+  const bbox = grownFrom ?? edit.bbox
+  const next: ParagraphEdit = { ...rest, newText, bbox, ...(runs ? { runs } : {}) }
+  // A text box added in the app has no paragraph in the file.
+  const box = paragraph ?? ({ ...next, id: edit.paragraphId, originalText: '', lines: [] } as unknown as ParagraphBox)
+  const fit = isRedrawnInRuns(next)
+    ? { bbox: growParagraphBboxForStyledText(box, next, pageSize) }
+    : growBoxForLongerText(box, next, pageSize)
+  return fit.bbox === bbox
+    ? next
+    : { ...next, ...fit, grownFrom: bbox, maskBbox: edit.maskBbox ?? box.bbox }
+}
+
+function replaceAllIn(text: string, runs: StyledRun[] | undefined, pattern: RegExp, replacement: string) {
+  const newText = text.replace(pattern, replacement)
+  const changed = runs && replaceInRuns(
+    runs,
+    [...text.matchAll(pattern)].map((m) => ({
+      start: m.index, end: m.index + m[0].length, text: expandReplacement(m, replacement),
+    })),
+  )
+  return { newText, runs: changed && concatRuns(changed) === newText ? changed : undefined }
+}
+
 /** Pure: from a paragraph list + matches, build the ParagraphEdit
  *  entries that route through the engine bake. Each edit replaces ALL
  *  matches inside a paragraph in one pass (so Replace All on a
@@ -116,15 +171,24 @@ export function buildBodyReplaceEditsFromParagraphs(
   paragraphs: ParagraphBox[],
   pattern: RegExp,
   replacement: string,
+  pageSize?: PageSize,
+  unsaved: ParagraphEdit[] = [],
 ): ParagraphEdit[] {
   const out: ParagraphEdit[] = []
+  // What was typed since the last save is what the page shows.
+  for (const edit of unsaved) {
+    if (!edit.newText) continue
+    const { newText, runs } = replaceAllIn(edit.newText, edit.runs, pattern, replacement)
+    if (newText === edit.newText) continue
+    const paragraph = paragraphs.find((p) => p.id === edit.paragraphId)
+    out.push(editWithText(edit, newText, runs, paragraph, pageSize))
+  }
+  const edited = new Set(unsaved.map((e) => e.paragraphId))
   for (const p of paragraphs) {
-    pattern.lastIndex = 0
-    if (!pattern.test(p.originalText)) continue
-    pattern.lastIndex = 0
-    const newText = p.originalText.replace(pattern, replacement)
+    if (edited.has(p.id)) continue
+    const { newText, runs } = replaceAllIn(p.originalText, p.runs, pattern, replacement)
     if (newText === p.originalText) continue
-    out.push({
+    const edit: ParagraphEdit = {
       paragraphId: p.id,
       bbox: { ...p.bbox },
       originalText: p.originalText,
@@ -135,6 +199,8 @@ export function buildBodyReplaceEditsFromParagraphs(
       fontFamily: p.fontFamily,
       bold: p.bold,
       italic: p.italic,
+      ...sourceLookOf(p),
+      ...(runs ? { runs } : {}),
       // Session 5: layout metadata rides every edit origin so the save
       // seam can preserve detected alignment (or record its loss) and
       // keep the R5b font-recovery state without a save-time recluster.
@@ -146,7 +212,11 @@ export function buildBodyReplaceEditsFromParagraphs(
       layoutDetectedAlign: p.layout?.align,
       layoutWeakCenterEvidence: p.layout?.weakCenterEvidence,
       fontFamilyIsGenericFallback: p.fontFamilyIsGenericFallback,
-    })
+    }
+    // Longer words need a wider box, as they do while typing. Without it the
+    // last word of a full line drops onto the line below.
+    const fit = growBoxForLongerText(p, edit, pageSize)
+    out.push(fit.bbox === edit.bbox ? edit : { ...edit, ...fit, grownFrom: p.bbox, maskBbox: p.bbox })
   }
   return out
 }
@@ -159,13 +229,14 @@ export async function buildBodyReplaceEdits(
   needle: string,
   replacement: string,
   opts: BodyFindOpts = {},
+  unsavedOn: (pageIndex: number) => ParagraphEdit[] = () => [],
 ): Promise<Map<number, ParagraphEdit[]>> {
   const out = new Map<number, ParagraphEdit[]>()
   if (!needle) return out
   const pattern = buildBodyPattern(needle, opts)
   const pageCount = pdfDoc.numPages
   for (let i = 0; i < pageCount; i++) {
-    const { paragraphs } = await clusterParagraphs(pdfDoc, i)
+    const { paragraphs, pageWidth, pageHeight } = await clusterParagraphs(pdfDoc, i)
     // Re-build pattern per page since /g state carries lastIndex
     // across uses — using a fresh RegExp avoids cross-page bleed.
     const perPagePattern = buildBodyPattern(needle, opts)
@@ -173,6 +244,8 @@ export async function buildBodyReplaceEdits(
       paragraphs,
       perPagePattern,
       replacement,
+      { width: pageWidth, height: pageHeight },
+      unsavedOn(i),
     )
     if (edits.length > 0) out.set(i, edits)
   }
@@ -187,14 +260,16 @@ export function countReplacementsInEdits(
   edits: Map<number, ParagraphEdit[]>,
   needle: string,
   opts: BodyFindOpts = {},
+  unsavedOn: (pageIndex: number) => ParagraphEdit[] = () => [],
 ): number {
   if (!needle || edits.size === 0) return 0
   const pattern = buildBodyPattern(needle, opts)
   let total = 0
-  for (const pageEdits of edits.values()) {
+  for (const [pageIndex, pageEdits] of edits) {
     for (const e of pageEdits) {
       pattern.lastIndex = 0
-      const m = e.originalText.match(pattern)
+      const before = unsavedOn(pageIndex).find((u) => u.paragraphId === e.paragraphId)
+      const m = (before?.newText ?? e.originalText).match(pattern)
       if (m) total += m.length
     }
   }

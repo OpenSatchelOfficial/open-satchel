@@ -1,3 +1,4 @@
+import { askAboutAllUnsaved } from '../lib/actions'
 import { useEffect, useState, type CSSProperties } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
@@ -141,6 +142,7 @@ export default function AboutDialog({ onClose }: Props) {
 
   async function handleInstallUpdate() {
     if (!availableUpdate) return
+    if (!(await askAboutAllUnsaved('when the update restarts the app'))) return
     setUpdateBusy(true)
     setUpdateStatus({ kind: 'ok', message: 'Preparing update...' })
     try {

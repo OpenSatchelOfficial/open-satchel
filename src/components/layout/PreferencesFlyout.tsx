@@ -1,3 +1,4 @@
+import { askAboutAllUnsaved } from '../../lib/actions'
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { useUIStore } from '../../stores/uiStore'
 import { I } from '../icons'
@@ -91,6 +92,7 @@ export default function PreferencesFlyout({ onClose }: { onClose: () => void }) 
 
   const installUpdate = async () => {
     if (!availableUpdate) return
+    if (!(await askAboutAllUnsaved('when the update restarts the app'))) return
     setUpdateAction('installing')
     setUpdateStatus({ kind: 'ok', message: 'Preparing update...' })
     try {

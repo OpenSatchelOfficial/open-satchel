@@ -5,6 +5,7 @@ import { useUIStore } from '../../stores/uiStore'
 import type { PdfFormatState } from './index'
 import { addFormFields, listFormFields, deleteFormField, type FormFieldSpec, type FormFieldInfo } from '../../services/pdfForms'
 import { flattenForm } from '../../services/pdfOps'
+import { placeOfShownPage, shownPlaceOf } from './shownPage'
 
 interface Props {
   tabId: string
@@ -42,7 +43,8 @@ export default function FormDesignerDialog({ tabId, onClose }: Props) {
     setLoading(true)
     try {
       const list = await listFormFields(state.pdfBytes)
-      setFields(list)
+      // Fields on a deleted page go when the file is saved.
+      setFields(list.filter((f) => f.page === undefined || shownPlaceOf(state.pages, f.page) >= 0))
     } finally {
       setLoading(false)
     }
@@ -55,11 +57,14 @@ export default function FormDesignerDialog({ tabId, onClose }: Props) {
   const totalPages = state.pages.filter((p) => !p.deleted).length
 
   const addField = async () => {
+    const shown = Math.max(0, Math.min(totalPages - 1, page - 1))
+    const pageIndex = state.pages[placeOfShownPage(state.pages, shown)]?.pageIndex ?? -1
+    if (pageIndex < 0) { setStatus('This page is not in the file yet. Save first, then add the field.'); return }
     setStatus('Adding field…')
     const spec: FormFieldSpec = {
       kind,
       name,
-      page: Math.max(0, Math.min(totalPages - 1, page - 1)),
+      page: pageIndex,
       rect: { x, y, width, height },
       defaultValue: kind === 'checkbox' ? defaultValue.toLowerCase() === 'true' : defaultValue,
       options: (kind === 'dropdown' || kind === 'radio')
@@ -71,7 +76,7 @@ export default function FormDesignerDialog({ tabId, onClose }: Props) {
       const bytes = await addFormFields(state.pdfBytes, [spec])
       useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes }))
       useTabStore.getState().setTabDirty(tabId, true)
-      setStatus(`Added "${name}" (${kind}) on page ${page}.`)
+      setStatus(`Added "${name}" (${kind}) on page ${shown + 1}.`)
       setName((n) => nextFieldName(n))
       await reload()
     } catch (e) {
@@ -164,9 +169,9 @@ export default function FormDesignerDialog({ tabId, onClose }: Props) {
                     <span style={{ flex: 1, fontSize: 11, fontWeight: 500, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {f.name}
                     </span>
-                    {f.page !== undefined && (
-                      <button data-testid={`field-jump-${i}`} onClick={() => jumpTo(f.page!)}
-                        style={smBtn}>p{f.page + 1}</button>
+                    {shownPlaceOf(state.pages, f.page) >= 0 && (
+                      <button data-testid={`field-jump-${i}`} onClick={() => jumpTo(shownPlaceOf(state.pages, f.page))}
+                        style={smBtn}>p{shownPlaceOf(state.pages, f.page) + 1}</button>
                     )}
                     <button data-testid={`field-del-${i}`} onClick={() => removeField(f.name)}
                       style={{ ...smBtn, color: 'var(--danger)' }}>✕</button>

@@ -19,6 +19,7 @@ async function downloadBytes(_name: string, bytes: Uint8Array, _mime = 'image/pn
 
 export default function SnipPinDialog({ tabId, onClose }: Props) {
   const state = useFormatStore((s) => s.data[tabId] as PdfFormatState | undefined)
+  const pageCount = state?.pages.filter((p) => !p.deleted).length ?? 0
   const [pageIdx, setPageIdx] = useState(0)
   const [pngUrl, setPngUrl] = useState<string | null>(null)
   const [rect, setRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
@@ -94,7 +95,7 @@ export default function SnipPinDialog({ tabId, onClose }: Props) {
           <h3 style={{ margin:0, fontSize: 14 }}>Snip &amp; Pin</h3>
           <div style={{ display:'flex', gap:8, alignItems:'center' }}>
             <label style={{ fontSize: 11 }}>Page</label>
-            <input data-testid="snip-page" type="number" min={1} max={state.pageCount} value={pageIdx + 1} onChange={(e) => setPageIdx(Math.max(0, Math.min(state.pageCount - 1, Number(e.target.value) - 1)))} style={{ width: 50 }} />
+            <input data-testid="snip-page" type="number" min={1} max={pageCount} value={pageIdx + 1} onChange={(e) => setPageIdx(Math.max(0, Math.min(pageCount - 1, Number(e.target.value) - 1)))} style={{ width: 50 }} />
             <button data-testid="snip-screen" onClick={async () => {
               if (!window.api?.capture?.screen) return
               const png = await window.api.capture.screen()

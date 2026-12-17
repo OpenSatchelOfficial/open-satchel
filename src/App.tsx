@@ -1,10 +1,12 @@
 import { useEffect } from 'react'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import AppShell from './components/layout/AppShell'
 import EncryptedOpenDialog from './components/EncryptedOpenDialog'
 import UpdateNoticeToast from './components/UpdateNoticeToast'
 import ConfirmModal from './components/ConfirmModal'
 import { registerGlobalShortcuts } from './lib/shortcuts'
 import { useAutoSave } from './hooks/useAutoSave'
+import { askAboutAllUnsaved } from './lib/actions'
 import { useUIStore, applyAccent } from './stores/uiStore'
 
 // Re-export action helpers that were historically attached to App.tsx in
@@ -106,6 +108,22 @@ export default function App() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
+  }, [])
+
+  // Ask about unsaved work before the window closes. Tauri closes the window
+  // itself when the handler returns without preventing it.
+  useEffect(() => {
+    if (!('__TAURI_INTERNALS__' in window)) return
+    const stop = getCurrentWindow().onCloseRequested(async (event) => {
+      let close = true
+      try {
+        close = await askAboutAllUnsaved('when the window closes')
+      } catch (err) {
+        console.error('[close] could not ask about unsaved work:', err)
+      }
+      if (!close) event.preventDefault()
+    })
+    return () => { void stop.then((unlisten) => unlisten()) }
   }, [])
 
   useAutoSave()

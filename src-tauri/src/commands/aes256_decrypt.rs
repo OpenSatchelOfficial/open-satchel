@@ -156,7 +156,13 @@ pub fn decrypt_aes256_native(bytes: &[u8], password: &str, rev: u8) -> NativeDec
     let o_validation_salt = &o[32..40];
     let o_key_salt = &o[40..48];
 
-    let pw = password_bytes(password);
+    // Accented letters are UTF-8 here, but some writers used one byte each.
+    let Some(pw) = password_candidates(password).into_iter().find(|pw| {
+        kdf(r, pw, u_validation_salt, None) == u_hash
+            || kdf(r, pw, o_validation_salt, Some(&u)) == o_hash
+    }) else {
+        return NativeDecryptOutcome::WrongPassword;
+    };
 
     // Try the user password first, then the owner password. The /O
     // computation mixes in the full 48-byte /U (per ISO 32000-2).
@@ -165,13 +171,11 @@ pub fn decrypt_aes256_native(bytes: &[u8], password: &str, rev: u8) -> NativeDec
             Some(k) => k,
             None => return Unsupported("native: /UE FEK decrypt failed".into()),
         }
-    } else if kdf(r, &pw, o_validation_salt, Some(&u)) == o_hash {
+    } else {
         match recover_fek(r, &pw, o_key_salt, Some(&u), &oe) {
             Some(k) => k,
             None => return Unsupported("native: /OE FEK decrypt failed".into()),
         }
-    } else {
-        return NativeDecryptOutcome::WrongPassword;
     };
 
     // ── Walk every object and decrypt strings + stream content ──────
@@ -418,14 +422,57 @@ fn aes128_cbc_encrypt_nopad(data: &[u8], key: &[u8], iv: &[u8]) -> Vec<u8> {
 }
 
 /// PDF 2.0 passwords are UTF-8, truncated to 127 bytes (ISO 32000-2
-/// §7.6.4.3.4). We mirror `pdfCryptoR6.ts` `bytesOfPassword`.
-fn password_bytes(pw: &str) -> Vec<u8> {
-    let b = pw.as_bytes();
-    if b.len() > 127 {
-        b[..127].to_vec()
-    } else {
-        b.to_vec()
+/// §7.6.4.3.4), the same as `pdfPasswordBytes.ts`. The one-byte spellings
+/// come after it, for files whose writer did not follow that.
+fn password_candidates(pw: &str) -> Vec<Vec<u8>> {
+    let mut out = vec![pw.as_bytes().to_vec()];
+    for other in legacy_password_candidates(pw) {
+        if !out.contains(&other) {
+            out.push(other);
+        }
     }
+    for b in &mut out {
+        b.truncate(127);
+    }
+    out
+}
+
+/// PDFDocEncoding where it differs from Latin-1 (ISO 32000-1, Annex D.2).
+const PDF_DOC_SPECIAL: &[(char, u8)] = &[
+    ('\u{2D8}', 0x18), ('\u{2C7}', 0x19), ('\u{2C6}', 0x1a), ('\u{2D9}', 0x1b),
+    ('\u{2DD}', 0x1c), ('\u{2DB}', 0x1d), ('\u{2DA}', 0x1e), ('\u{2DC}', 0x1f),
+    ('\u{2022}', 0x80), ('\u{2020}', 0x81), ('\u{2021}', 0x82), ('\u{2026}', 0x83),
+    ('\u{2014}', 0x84), ('\u{2013}', 0x85), ('\u{192}', 0x86), ('\u{2044}', 0x87),
+    ('\u{2039}', 0x88), ('\u{203A}', 0x89), ('\u{2212}', 0x8a), ('\u{2030}', 0x8b),
+    ('\u{201E}', 0x8c), ('\u{201C}', 0x8d), ('\u{201D}', 0x8e), ('\u{2018}', 0x8f),
+    ('\u{2019}', 0x90), ('\u{201A}', 0x91), ('\u{2122}', 0x92), ('\u{FB01}', 0x93),
+    ('\u{FB02}', 0x94), ('\u{141}', 0x95), ('\u{152}', 0x96), ('\u{160}', 0x97),
+    ('\u{178}', 0x98), ('\u{17D}', 0x99), ('\u{131}', 0x9a), ('\u{142}', 0x9b),
+    ('\u{153}', 0x9c), ('\u{161}', 0x9d), ('\u{17E}', 0x9e), ('\u{20AC}', 0xa0),
+];
+
+/// The bytes an older file (RC4, AES-128) may have been locked with. The
+/// standard says PDFDocEncoding; writers also used plain Latin-1 and UTF-8.
+pub fn legacy_password_candidates(pw: &str) -> Vec<Vec<u8>> {
+    let latin1 = |c: char| u8::try_from(u32::from(c)).ok();
+    let doc_encoded: Option<Vec<u8>> = pw
+        .chars()
+        .map(|c| {
+            PDF_DOC_SPECIAL
+                .iter()
+                .find(|(ch, _)| *ch == c)
+                .map(|(_, b)| *b)
+                .or_else(|| latin1(c))
+        })
+        .collect();
+    let latin: Option<Vec<u8>> = pw.chars().map(latin1).collect();
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for candidate in [doc_encoded, latin, Some(pw.as_bytes().to_vec())].into_iter().flatten() {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -433,8 +480,8 @@ mod tests {
     use super::*;
 
     /// The committed AES-256 R=6 fixture, produced by
-    /// `scripts/_gen-encrypted-fixture.mjs` (zgapdfsigner + pdfCryptoR6)
-    /// and independently openable by qpdf. user pw `user-pass-123`,
+    /// `scripts/gen-encrypted-fixture.py` (pypdf), so the vector does not
+    /// come from our own encryptor. user pw `user-pass-123`,
     /// owner pw `owner-pass-456`.
     fn fixture_bytes() -> Vec<u8> {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -457,9 +504,8 @@ mod tests {
     }
 
     /// Algorithm 2.B must reproduce the fixture's /U hash from the user
-    /// password — a vector independently produced by pdfCryptoR6.ts and
-    /// independently validated by qpdf opening the same file. If this
-    /// passes, the KDF byte-matches two other implementations.
+    /// password. pypdf made that hash, so a pass means our key
+    /// derivation agrees with another implementation.
     #[test]
     fn hash2b_reproduces_fixture_user_hash() {
         let bytes = fixture_bytes();
@@ -510,6 +556,21 @@ mod tests {
             NativeDecryptOutcome::WrongPassword => {}
             other => panic!("expected WrongPassword, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn accented_passwords_have_one_spelling_per_encoding() {
+        assert_eq!(legacy_password_candidates("plain"), vec![b"plain".to_vec()]);
+        assert_eq!(
+            legacy_password_candidates("pä"),
+            vec![vec![b'p', 0xe4], "pä".as_bytes().to_vec()]
+        );
+        // Ł has a byte in PDFDocEncoding but none in Latin-1.
+        assert_eq!(legacy_password_candidates("Ł")[0], vec![0x95]);
+        assert_eq!(password_candidates("pä")[0], "pä".as_bytes());
+        assert!(password_candidates(&"ä".repeat(100)).iter().all(|b| b.len() <= 127));
+        // No one-byte form at all: UTF-8 is all there is to try.
+        assert_eq!(legacy_password_candidates("ж"), vec!["ж".as_bytes().to_vec()]);
     }
 
     /// An unencrypted PDF has no /Encrypt — native declines (Unsupported),

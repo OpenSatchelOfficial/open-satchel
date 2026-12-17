@@ -57,9 +57,6 @@ export interface LayoutPageContext {
   pageIndex: number
   pageWidth: number
   pageHeight: number
-  /** Page /Rotate (degrees, multiples of 90). Non-zero rotation makes
-   *  the clusterer's bbox math unreliable, so auto layout is gated. */
-  rotation?: number
 }
 
 type ClassifiableParagraph = Pick<
@@ -582,24 +579,6 @@ export function classifyPdfParagraphLayouts<T extends ClassifiableParagraph>(
   ctx: LayoutPageContext,
 ): T[] {
   if (paragraphs.length === 0) return paragraphs
-
-  // Rotated pages (/Rotate 90/180/270 — scanned docs, landscape covers):
-  // itemGeometry() maps text coordinates without applying the rotation,
-  // so every bbox on such a page is positionally wrong (negative y,
-  // swapped axes). Classifying on top of bad geometry could mark text
-  // "safe" and let reflow shift it along the wrong axis. Gate the whole
-  // page as unsafe until rotation-aware editing lands.
-  if (((ctx.rotation ?? 0) % 360 + 360) % 360 !== 0) {
-    return paragraphs.map((p) => ({
-      ...p,
-      layout: {
-        role: 'ambiguous' as const,
-        safeForAutoReflow: false,
-        confidence: 0.9,
-        reasons: ['rotated page; auto layout is not supported on rotated pages yet'],
-      },
-    }))
-  }
 
   const assignments = new Map<string, Assignment>()
   const rows = rowGroups(paragraphs)

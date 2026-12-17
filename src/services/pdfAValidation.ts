@@ -223,6 +223,18 @@ export async function validatePdfA(
 
   // ── Check 9: Transparency — forbidden in PDF/A-1, allowed in 2/3 ─
   if (part === 1) {
+    let seeThrough = 0
+    for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+      if (!(obj instanceof PDFRawStream) || obj.dict.get(PDFName.of('Subtype'))?.toString() !== '/Image') continue
+      if (obj.dict.get(PDFName.of('SMask'))) seeThrough++
+    }
+    if (seeThrough > 0) {
+      issues.push({
+        severity: 'error', code: 'PDFA-8',
+        message: `${seeThrough} picture(s) have see-through parts (forbidden in PDF/A-1)`,
+        remediation: 'Convert to PDF/A-2B (which permits transparency)'
+      })
+    }
     let transparencyPage = -1
     for (let i = 0; i < doc.getPageCount(); i++) {
       const page = doc.getPage(i)

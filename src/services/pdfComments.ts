@@ -52,6 +52,81 @@ export interface NativeStickyNoteSnapshot {
   rectPdf?: [number, number, number, number]
   contents?: string
   author?: string
+  /** How the note looks in the file, to tell whether it was changed since. */
+  inFile?: NoteLook
+}
+
+interface NoteLook {
+  left: number
+  top: number
+  contents: string
+  author: string
+  color: string
+  replies: string
+}
+
+type NoteObject = Record<string, unknown>
+
+const isNote = (obj: NoteObject) => !!obj.__isStickyNote || obj.__kind === 'sticky_note'
+
+function lookOf(obj: NoteObject): NoteLook {
+  const text = (value: unknown) => (typeof value === 'string' ? value : '')
+  const replies = Array.isArray(obj.__replies) ? obj.__replies as StoredCommentReply[] : []
+  return {
+    left: Number(obj.left ?? 0),
+    top: Number(obj.top ?? 0),
+    contents: text(obj.__contents),
+    author: text(obj.__author),
+    color: text(obj.__color).toLowerCase(),
+    replies: JSON.stringify(replies.map((r) => [r.id, r.author, r.body])),
+  }
+}
+
+/** The notes of a page that are in the file just as they are on the screen. */
+function unchangedNotes(page: PdfPageState): Map<NoteObject, NativeStickyNoteSnapshot> {
+  const objects = (page.fabricJSON as { objects?: NoteObject[] } | null)?.objects ?? []
+  const notes = objects.filter(isNote)
+  const out = new Map<NoteObject, NativeStickyNoteSnapshot>()
+  for (const obj of notes) {
+    // Two notes with one name can only be written again together.
+    if (notes.filter((other) => other.__id === obj.__id).length > 1) continue
+    const known = page._nativeStickyNotes?.find((note) => note.id === obj.__id)
+    if (!known?.inFile) continue
+    const now = lookOf(obj)
+    const { left, top, ...rest } = known.inFile
+    if (Math.abs(now.left - left) > 0.5 || Math.abs(now.top - top) > 0.5) continue
+    if (Object.entries(rest).every(([key, value]) => now[key as keyof NoteLook] === value)) out.set(obj, known)
+  }
+  return out
+}
+
+/** The page without the notes that nobody changed. A save leaves those in the
+ *  file as they are, with everything another program stored with them. */
+export function withoutUnchangedNotes(page: PdfPageState): PdfPageState {
+  const unchanged = unchangedNotes(page)
+  if (unchanged.size === 0) return page
+  const json = page.fabricJSON as { objects: NoteObject[] }
+  const known = new Set(unchanged.values())
+  return {
+    ...page,
+    fabricJSON: { ...json, objects: json.objects.filter((obj) => !unchanged.has(obj)) },
+    _nativeStickyNotes: page._nativeStickyNotes?.filter((note) => !known.has(note)),
+  }
+}
+
+/** What the file knows about the notes of a page once the page is saved. */
+export function notesInFile(page: PdfPageState): NativeStickyNoteSnapshot[] {
+  const unchanged = unchangedNotes(page)
+  const objects = (page.fabricJSON as { objects?: NoteObject[] } | null)?.objects ?? []
+  return objects
+    .filter((obj) => isNote(obj) && typeof obj.__id === 'string' && obj.__id)
+    .map((obj) => unchanged.get(obj) ?? {
+      id: obj.__id as string,
+      hadName: true,
+      contents: typeof obj.__contents === 'string' ? obj.__contents : undefined,
+      author: typeof obj.__author === 'string' ? obj.__author : undefined,
+      inFile: lookOf(obj),
+    })
 }
 
 export interface NativeStickyNoteImport {
@@ -333,7 +408,7 @@ export async function extractNativeStickyNoteImports(bytes: Uint8Array): Promise
 
   for (let pageIndex = 0; pageIndex < doc.getPageCount(); pageIndex++) {
     const page = doc.getPage(pageIndex)
-    const annots = page.node.lookup(PDFName.of('Annots'), PDFArray)
+    const annots = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray)
     if (!annots) continue
     const pageHeight = page.getHeight()
 
@@ -351,12 +426,12 @@ export async function extractNativeStickyNoteImports(bytes: Uint8Array): Promise
 
     for (let i = 0; i < annots.size(); i++) {
       const refKey = String(annots.get(i) ?? '')
-      const annot = annots.lookup(i, PDFDict)
+      const annot = annots.lookupMaybe(i, PDFDict)
       if (!annot) continue
       const subtype = annot.get(PDFName.of('Subtype'))?.toString()
       if (subtype !== '/Text') continue
 
-      const rectArray = annot.lookup(PDFName.of('Rect'), PDFArray)
+      const rectArray = annot.lookupMaybe(PDFName.of('Rect'), PDFArray)
       if (!rectArray || rectArray.size() < 4) continue
       const rect = [0, 1, 2, 3].map((idx) => numberFromPdfObject(rectArray.lookup(idx)))
       if (rect.some((n) => n == null)) continue
@@ -369,7 +444,7 @@ export async function extractNativeStickyNoteImports(bytes: Uint8Array): Promise
       const replyToRefKey = String(annot.get(PDFName.of('IRT')) ?? '')
       const id = nm || `sticky_native_${pageIndex}_${i}_${Math.round(x1)}_${Math.round(y1)}`
 
-      const colorArray = annot.lookup(PDFName.of('C'), PDFArray)
+      const colorArray = annot.lookupMaybe(PDFName.of('C'), PDFArray)
       const colorValues: number[] = []
       if (colorArray) {
         for (let ci = 0; ci < colorArray.size(); ci++) {
@@ -415,22 +490,18 @@ export async function extractNativeStickyNoteImports(bytes: Uint8Array): Promise
         author: entry.author,
       }
       const [x1, , , y2] = entry.rect
-
-      out.push({
-        pageIndex,
+      const object = makeImportedStickyMarker({
+        id: entry.id,
+        left: x1,
+        top: pageHeight - y2,
+        body: entry.body,
+        author: entry.author,
+        createdAt: parsePdfDate(entry.modified),
+        color: entry.color,
         snapshot,
-        object: makeImportedStickyMarker({
-          id: entry.id,
-          left: x1,
-          top: pageHeight - y2,
-          body: entry.body,
-          author: entry.author,
-          createdAt: parsePdfDate(entry.modified),
-          color: entry.color,
-          snapshot,
-          replies: repliesByParentRef.get(entry.refKey) ?? [],
-        }),
+        replies: repliesByParentRef.get(entry.refKey) ?? [],
       })
+      out.push({ pageIndex, snapshot: { ...snapshot, inFile: lookOf(object) }, object })
     }
   }
   return out
@@ -438,8 +509,7 @@ export async function extractNativeStickyNoteImports(bytes: Uint8Array): Promise
 
 export function listComments(state: PdfFormatState): Comment[] {
   const out: Comment[] = []
-  state.pages.forEach((page: PdfPageState, pageIndex: number) => {
-    if (page.deleted) return
+  state.pages.filter((page) => !page.deleted).forEach((page: PdfPageState, pageIndex: number) => {
     const fj = page.fabricJSON as { objects?: Array<Record<string, unknown>> } | null
     const objs = fj?.objects ?? []
     objs.forEach((obj, objectIndex) => {
@@ -493,29 +563,24 @@ export interface CommentThread {
 }
 
 export function groupIntoThreads(comments: Comment[]): CommentThread[] {
+  // A file may use the same name for a comment on every page.
+  const keyOf = (c: Comment, id: string) => `${c.pageIndex}/${id}`
   const byId = new Map<string, Comment>()
-  for (const c of comments) byId.set(c.id, c)
-  const threads = new Map<string, CommentThread>()
+  for (const c of comments) byId.set(keyOf(c, c.id), c)
+  const parentOf = (c: Comment) => {
+    const parent = c.parentId ? byId.get(keyOf(c, c.parentId)) : undefined
+    return parent === c ? undefined : parent
+  }
+  const threads = new Map<Comment, CommentThread>()
   for (const c of comments) {
-    if (c.parentId && byId.has(c.parentId)) continue // reply, handled below
-    threads.set(c.id, { root: c, replies: [] })
+    if (parentOf(c)) continue // reply, handled below
+    threads.set(c, { root: c, replies: [] })
   }
   for (const c of comments) {
-    if (!c.parentId) continue
     // Walk up to root
-    let curId = c.parentId
-    let hops = 0
-    while (hops < 100) {
-      const parent = byId.get(curId)
-      if (!parent) break
-      if (!parent.parentId || !byId.has(parent.parentId)) {
-        const t = threads.get(curId)
-        if (t) t.replies.push(c)
-        break
-      }
-      curId = parent.parentId
-      hops++
-    }
+    let root = parentOf(c)
+    for (let hops = 0; root && parentOf(root) && hops < 100; hops++) root = parentOf(root)
+    if (root) threads.get(root)?.replies.push(c)
   }
   return [...threads.values()].sort((a, b) => {
     if (a.root.pageIndex !== b.root.pageIndex) return a.root.pageIndex - b.root.pageIndex

@@ -58,6 +58,12 @@ const CUSTOM_PROPS = [
   '__id', '__contents', '__color', '__status', '__parentId', '__replies',
   '__nativeStickyMarker', '__nativeStickyImported', '__nativeStickySnapshot',
   '__redactionMarked', '__redactionTargetId', '__redactionOverlay',
+  // §9n: the zoom a redaction mark was DRAWN at. Its left/top/width are
+  // "PDF-point x zoom" CSS px and do NOT re-scale on a later zoom change,
+  // so the save must divide by THIS zoom (not the current UI zoom) to
+  // recover the true PDF region. Must persist, or a save at a different
+  // zoom mis-places the burn (secret survives + false 'permanence verified').
+  '__redactionZoom',
 ]
 
 function serializeFabricCanvas(fc: FabricCanvasClass): Record<string, unknown> {
@@ -234,6 +240,20 @@ export default function FabricCanvas({ tabId, pageIndex, width, height, pdfDoc, 
       fc.renderAll()
     }
 
+    // §9n: stamp the draw-time zoom onto a NEW redaction mark BEFORE
+    // saveState persists it. Skipped during hydration (a re-loaded mark
+    // keeps its stored __redactionZoom); only stamp if not already set,
+    // so re-adds never overwrite the true draw-zoom.
+    const stampRedactionZoom = (e: any) => {
+      if (hydratingRef.current) return
+      const obj = e?.target
+      if (!obj) return
+      const at = obj.__annotationType
+      if ((at === 'redact' || at === 'redaction_mark') && typeof obj.__redactionZoom !== 'number') {
+        obj.__redactionZoom = useUIStore.getState().zoom || 1
+      }
+    }
+    fc.on('object:added', stampRedactionZoom)
     fc.on('object:added', saveState)
     fc.on('object:modified', saveState)
     fc.on('object:removed', saveState)
@@ -298,6 +318,15 @@ export default function FabricCanvas({ tabId, pageIndex, width, height, pdfDoc, 
 
     hydrateCanvasFromJson(fabricJSON)
   }, [fabricJSON, hydrateCanvasFromJson])
+
+  // The Delete key and the ribbon act on what is selected, so nothing stays
+  // selected on a page that is not being edited.
+  useEffect(() => {
+    const fc = fabricRef.current
+    if (!fc || interactive || fc.getActiveObjects().length === 0) return
+    fc.discardActiveObject()
+    fc.renderAll()
+  }, [interactive])
 
   // Update dimensions
   useEffect(() => {

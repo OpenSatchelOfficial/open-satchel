@@ -12,7 +12,7 @@ import {
   rotatePages,
   extractText,
   setPdfThumbnail, setPdfThumbnailFromPage,
-  setPageLabels, sanitizePdf,
+  setPageLabels, sanitizePdf, STRIP_NOTHING,
   type PageLabelRange, type PageLabelStyle,
 } from '../../services/pdfOps'
 import { executeWorkflow, PRESET_WORKFLOWS, type ActionStep, type ActionStepType } from '../../services/actionWizard'
@@ -40,15 +40,18 @@ import { resolveOutputBytes } from '../../services/pdfPrint'
 import { stateHasManualRedactions } from '../../services/pdfManualRedactions'
 import { generateSelfSignedCert, listSignatures, type CertIdentity } from '../../services/pdfSign'
 import { finalizeSecurityCopy } from '../../services/pdfSecurityFinalize'
+import { filePagesShown, placeOfShownPage, plainPage, shownPlaceOf } from './shownPage'
 
 interface Props {
   tabId: string
   onClose: () => void
+  /** The section the window opens on. The button that opened it decides. */
+  initialSection?: PdfAdvancedSection
 }
 
-type Section = 'metadata' | 'organize' | 'convert' | 'bookmarks' | 'text' | 'compare' | 'optimize' | 'sign' | 'pages' | 'highlights' | 'thumbnail' | 'pagelabels' | 'sanitize' | 'wizard' | 'pdfa' | 'accessibility' | 'images' | 'crop' | 'links' | 'redact_verify' | 'fonts' | 'stats'
+export type PdfAdvancedSection = 'metadata' | 'organize' | 'convert' | 'bookmarks' | 'text' | 'compare' | 'optimize' | 'sign' | 'pages' | 'highlights' | 'thumbnail' | 'pagelabels' | 'sanitize' | 'wizard' | 'pdfa' | 'accessibility' | 'images' | 'crop' | 'links' | 'redact_verify' | 'fonts' | 'stats'
 
-const SECTIONS: { id: Section; label: string }[] = [
+const SECTIONS: { id: PdfAdvancedSection; label: string }[] = [
   { id: 'metadata', label: 'Metadata' },
   { id: 'stats', label: 'Statistics' },
   { id: 'thumbnail', label: 'Thumbnail' },
@@ -77,8 +80,8 @@ async function downloadBytes(_name: string, bytes: Uint8Array, _mime = 'applicat
   await window.api.file.saveAs(bytes)
 }
 
-export default function PdfAdvancedDialog({ tabId, onClose }: Props) {
-  const [section, setSection] = useState<Section>('metadata')
+export default function PdfAdvancedDialog({ tabId, onClose, initialSection = 'metadata' }: Props) {
+  const [section, setSection] = useState<PdfAdvancedSection>(initialSection)
   const [status, setStatus] = useState<string>('')
   const state = useFormatStore((s) => s.data[tabId] as PdfFormatState | undefined)
 
@@ -213,7 +216,9 @@ function OrganizeSection({ state, tabId, onStatus }: { state: PdfFormatState; ta
     onStatus(`Split into ${chunks.length} files (downloaded).`)
   }
   const doBates = async () => {
-    const stamped = await applyBatesNumbering(state.pdfBytes, { prefix: batesPrefix, start: batesStart, digits: 6 })
+    let pageOrder: number[]
+    try { pageOrder = filePagesShown(state.pages) } catch (e) { onStatus((e as Error).message); return }
+    const stamped = await applyBatesNumbering(state.pdfBytes, { prefix: batesPrefix, start: batesStart, digits: 6, pageOrder })
     useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: stamped }))
     useTabStore.getState().setTabDirty(tabId, true)
     onStatus(`Bates numbering applied (${batesPrefix}${String(batesStart).padStart(6,'0')}+)`)
@@ -348,7 +353,9 @@ function PagesSection({ state, tabId, onStatus }: { state: PdfFormatState; tabId
   const [bgColor, setBgColor] = useState('#fafbf4')
 
   const addNumbers = async () => {
-    const bytes = await addPageNumbers(state.pdfBytes, { format: pageNumFormat })
+    let pageOrder: number[]
+    try { pageOrder = filePagesShown(state.pages) } catch (e) { onStatus((e as Error).message); return }
+    const bytes = await addPageNumbers(state.pdfBytes, { format: pageNumFormat, pageOrder })
     useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes }))
     useTabStore.getState().setTabDirty(tabId, true)
     onStatus(`Page numbers added (${pageNumFormat}).`)
@@ -370,7 +377,9 @@ function PagesSection({ state, tabId, onStatus }: { state: PdfFormatState; tabId
       const file = input.files?.[0]; if (!file) return
       const srcBytes = new Uint8Array(await file.arrayBuffer())
       const bytes = await insertPagesFromPdf(state.pdfBytes, srcBytes, state.pageCount)
-      useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes }))
+      const pageCount = (await PDFDocument.load(bytes)).getPageCount()
+      const added = Array.from({ length: pageCount - state.pageCount }, (_, i) => plainPage(state.pageCount + i))
+      useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes, pageCount, pages: [...prev.pages, ...added] }))
       useTabStore.getState().setTabDirty(tabId, true)
       onStatus(`Inserted pages from ${file.name} at end.`)
     }
@@ -382,8 +391,12 @@ function PagesSection({ state, tabId, onStatus }: { state: PdfFormatState; tabId
     input.onchange = async () => {
       const file = input.files?.[0]; if (!file) return
       const srcBytes = new Uint8Array(await file.arrayBuffer())
-      const bytes = await replacePagesFromPdf(state.pdfBytes, srcBytes, 1, 1, 1)
-      useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes }))
+      const first = state.pages[placeOfShownPage(state.pages, 0)]?.pageIndex ?? -1
+      if (first < 0) { onStatus('Page 1 is not in the file yet. Save first, then replace it.'); return }
+      const bytes = await replacePagesFromPdf(state.pdfBytes, srcBytes, first + 1, first + 1, 1)
+      useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({
+        ...prev, pdfBytes: bytes, pages: prev.pages.map((p) => (p.pageIndex === first ? plainPage(first) : p)),
+      }))
       useTabStore.getState().setTabDirty(tabId, true)
       onStatus(`Replaced page 1 with page 1 of ${file.name}.`)
     }
@@ -418,7 +431,8 @@ function HighlightsSection({ state, onStatus }: { state: PdfFormatState; onStatu
   const [items, setItems] = useState<Array<{ page: number; text: string }>>([])
   const run = async () => {
     const extr = await extractText(state.pdfBytes)
-    const hls = exportHighlightsFromPages(state.pages, extr)
+    const left = state.pages.filter((p) => !p.deleted)
+    const hls = exportHighlightsFromPages(left, left.map((p) => extr[p.pageIndex]))
     setItems(hls)
     onStatus(`${hls.length} highlight(s) exported.`)
   }
@@ -527,7 +541,7 @@ function BookmarksSection({ state, tabId, onStatus }: { state: PdfFormatState; t
   const [bms, setBms] = useState<Bookmark[]>([])
   useEffect(() => { readBookmarks(state.pdfBytes).then(setBms) }, [state.pdfBytes])
   const update = (i: number, patch: Partial<Bookmark>) => setBms((prev) => prev.map((b, idx) => idx === i ? { ...b, ...patch } : b))
-  const add = () => setBms((prev) => [...prev, { title: 'New bookmark', page: 0 }])
+  const add = () => setBms((prev) => [...prev, { title: 'New bookmark', page: state.pages.find((p) => !p.deleted && p.pageIndex >= 0)?.pageIndex ?? 0 }])
   const remove = (i: number) => setBms((prev) => prev.filter((_, idx) => idx !== i))
   const save = async () => {
     const bytes = await writeFlatBookmarks(state.pdfBytes, bms)
@@ -542,7 +556,10 @@ function BookmarksSection({ state, tabId, onStatus }: { state: PdfFormatState; t
       {bms.map((bm, i) => (
         <div key={i} style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
           <input data-testid={`bm-title-${i}`} style={inp} value={bm.title} onChange={(e) => update(i, { title: e.target.value })} />
-          <input data-testid={`bm-page-${i}`} type="number" min={0} style={{ ...inp, width: 80 }} value={bm.page + 1} onChange={(e) => update(i, { page: Number(e.target.value) - 1 })} />
+          <input data-testid={`bm-page-${i}`} type="number" min={1} style={{ ...inp, width: 80 }} value={shownPlaceOf(state.pages, bm.page) + 1 || ''} onChange={(e) => {
+            const page = state.pages[placeOfShownPage(state.pages, Number(e.target.value) - 1)]
+            if (page && page.pageIndex >= 0) update(i, { page: page.pageIndex })
+          }} />
           <button onClick={() => remove(i)} style={{ ...btnSecondary, background: 'var(--danger)', color: '#fff' }}>✕</button>
         </div>
       ))}
@@ -1336,9 +1353,9 @@ function PdfASection({ state, tabId, onStatus }: { state: PdfFormatState; tabId:
         doc.setTitle('Untitled Document')
         bytes = new Uint8Array(await doc.save())
       }
-      if (issue.code === 'PDFA-2') bytes = await sanitizePdf(bytes, { stripJavaScript: true })
-      if (issue.code === 'PDFA-4') bytes = await sanitizePdf(bytes, { stripAttachments: true })
-      if (issue.code === 'PDFA-5') bytes = await sanitizePdf(bytes, { stripHiddenLayers: true })
+      if (issue.code === 'PDFA-2') bytes = await sanitizePdf(bytes, { ...STRIP_NOTHING, stripJavaScript: true })
+      if (issue.code === 'PDFA-4') bytes = await sanitizePdf(bytes, { ...STRIP_NOTHING, stripAttachments: true })
+      if (issue.code === 'PDFA-5') bytes = await sanitizePdf(bytes, { ...STRIP_NOTHING, stripHiddenLayers: true })
     }
     useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({ ...prev, pdfBytes: bytes }))
     useTabStore.getState().setTabDirty(tabId, true)
@@ -1738,7 +1755,12 @@ function CropSection({ state, tabId, onStatus }: { state: PdfFormatState; tabId:
     const doc = await PDFDocument.load(state.pdfBytes)
     const pages = doc.getPages()
     const currentPage = (await import('../../stores/uiStore')).useUIStore.getState().currentPage
-    const targets = applyTo === 'all' ? pages : [pages[currentPage]].filter(Boolean)
+    const inView = state.pages[placeOfShownPage(state.pages, currentPage)]
+    const targets = applyTo === 'all' ? pages : [pages[inView?.pageIndex ?? -1]].filter(Boolean)
+    if (targets.length === 0) {
+      onStatus('This page is not in the file yet. Save first, then crop it.')
+      return
+    }
 
     for (const page of targets) {
       const { width, height } = page.getSize()

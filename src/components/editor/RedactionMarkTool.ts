@@ -159,7 +159,10 @@ export function applyRedactionMarkTool(canvas: Canvas, onSave: () => void): void
   canvas.isDrawingMode = false
   canvas.selection = false
   canvas.skipTargetFind = false
-  canvas.defaultCursor = 'pointer'
+  // Crosshair on empty page (drag-create is a precision area gesture);
+  // pointer over objects (click marks the whole object for redaction).
+  canvas.defaultCursor = 'crosshair'
+  canvas.hoverCursor = 'pointer'
 
   let startX = 0
   let startY = 0
@@ -175,7 +178,9 @@ export function applyRedactionMarkTool(canvas: Canvas, onSave: () => void): void
     const pointer = canvas.getScenePoint(e.e)
     startX = pointer.x
     startY = pointer.y
-    rect = makeRedactionMarker({ left: startX, top: startY, width: 0, height: 20 })
+    // Zero-size until the first mouse:move sizes it to the drag. A synthetic
+    // starting height would hang a marker tail below the cursor on press.
+    rect = makeRedactionMarker({ left: startX, top: startY, width: 0, height: 0 })
     canvas.add(rect)
   })
 

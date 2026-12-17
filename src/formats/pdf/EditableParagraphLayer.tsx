@@ -14,7 +14,7 @@
 //   5. On save, pdfHandler.save whiteouts the bbox and draws the new
 //      text in its place via applyParagraphEditsToBytes
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
@@ -44,10 +44,16 @@ import {
   editCarriesRunStyling,
   expandParagraphBboxForDecorationMask,
   expandParagraphEditMaskForDecorations,
+  isRedrawnInRuns,
   paragraphStyleHasDecoration,
+  runsLookTheSame,
+  runsNeedOverlay,
+  sourceLookOf,
+  styleOfWholeText,
   syncRunsToEdit,
 } from '../../services/pdfParagraphEdits'
 import {
+  growBoxForLongerText,
   growParagraphBboxForStyledText,
   paragraphStylePatchNeedsAutoGrow,
 } from '../../services/pdfParagraphAutoGrow'
@@ -67,7 +73,20 @@ import {
   redactionMarkTargetId,
   stageElementRedactionMark,
 } from '../../services/pdfRedactionMarks'
+import { screenFontFamily } from '../../services/screenFont'
+import { takePageClick } from './scrollPage'
 import type { PdfFormatState } from './index'
+import { stableJson } from './saveCommit'
+import {
+  boxOnScreen,
+  distanceInLayer,
+  pointInLayer,
+  textViewOf,
+  turnedStyle,
+  turnOf,
+  type PageView,
+  type Turn,
+} from '../../services/pdfPageView'
 
 // Project the live page clusters into the lightweight shape the reflow
 // service plans with, so blur-time gating runs the exact same geometric
@@ -83,6 +102,7 @@ function toReflowParagraphs(paragraphs: ParagraphBox[]): ReflowParagraph[] {
     layoutSafeForAutoReflow: p.layout?.safeForAutoReflow,
     layoutFlowId: p.layout?.flowId,
     layoutReasons: p.layout?.reasons,
+    ...(p.runs ? { runs: p.runs, ...sourceLookOf(p) } : {}),
   }))
 }
 
@@ -94,6 +114,55 @@ function toReflowParagraphs(paragraphs: ParagraphBox[]): ReflowParagraph[] {
 // paragraph edits saved as a single line). innerText would do this
 // too, but it forces layout calc on every read; this walker stays
 // off the layout-thrash path.
+/** Number of characters before the cursor, or null when it is not in `el`. */
+function caretOffset(el: HTMLElement): number | null {
+  const sel = window.getSelection()
+  if (!sel || sel.rangeCount === 0) return null
+  const range = sel.getRangeAt(0)
+  if (!el.contains(range.endContainer)) return null
+  const before = document.createRange()
+  before.selectNodeContents(el)
+  before.setEnd(range.endContainer, range.endOffset)
+  return before.toString().length
+}
+
+/** Where the character at `offset` is. */
+function textPosition(el: HTMLElement, offset: number): { node: Text; offset: number } | null {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  let left = offset
+  let last: Text | null = null
+  for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
+    last = n
+    if (left <= n.length) break
+    left -= n.length
+  }
+  return last && { node: last, offset: Math.min(left, last.length) }
+}
+
+function placeCaret(el: HTMLElement, offset: number): void {
+  const at = textPosition(el, offset)
+  if (at) window.getSelection()?.collapse(at.node, at.offset)
+}
+
+/** Puts the cursor where the pointer is, if that is on the text of `el`. */
+function placeCaretAtPoint(el: HTMLElement, x: number, y: number): void {
+  const at = document.caretRangeFromPoint?.(x, y)
+  if (!at || !el.contains(at.startContainer)) return
+  window.getSelection()?.collapse(at.startContainer, at.startOffset)
+  if (at.startOffset > 0) return
+  // Between two words that look different, what is typed looks like the first.
+  const before = caretOffset(el)
+  if (before && el.textContent?.[before - 1] !== '\n') placeCaret(el, before)
+}
+
+/** Which line of the paragraph is under the pointer on the page. The lines of the
+ *  editor are closer together than those of a page with wide line spacing. */
+function lineOnPage(para: ParagraphBox, fromTop: number): number {
+  const distances = para.lines.map((line) =>
+    Math.abs(line.y + line.fontSize / 2 - para.bbox.y - fromTop))
+  return distances.indexOf(Math.min(...distances))
+}
+
 function readMultilineText(el: HTMLElement): string {
   const BLOCK = new Set(['DIV', 'P', 'LI', 'BLOCKQUOTE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'])
   const out: string[] = []
@@ -318,6 +387,30 @@ function formatSelection(
   }
 }
 
+/** A line under the whole box runs under all of its text, and a part of that text
+ *  can't be without it. This gives the line to the words instead, and keeps what is
+ *  selected. False when nothing is. */
+function giveLineToWords(el: HTMLElement, attr: 'underline' | 'strikethrough', scale: number): boolean {
+  const sel = window.getSelection()
+  if (!sel || sel.rangeCount === 0) return false
+  const range = sel.getRangeAt(0)
+  if (range.collapsed || !el.contains(range.commonAncestorContainer)) return false
+  const before = range.cloneRange()
+  before.selectNodeContents(el)
+  before.setEnd(range.startContainer, range.startOffset)
+  const start = before.toString().length
+  const end = start + range.toString().length
+  const runs = readStyledRuns(el, scale).map((run) => ({ ...run, [attr]: run[attr] ?? true }))
+  el.innerHTML = runsToHtml(runs, scale)
+  el.style.textDecorationLine = attr === 'underline' ? el.style.textDecorationLine.replace('underline', '') || 'none'
+    : el.style.textDecorationLine.replace('line-through', '') || 'none'
+  const from = textPosition(el, start)
+  const to = textPosition(el, end)
+  if (!from || !to) return false
+  sel.setBaseAndExtent(from.node, from.offset, to.node, to.offset)
+  return true
+}
+
 interface Props {
   tabId: string
   pageIndex: number
@@ -326,6 +419,8 @@ interface Props {
   width: number
   /** Displayed canvas height in CSS pixels. */
   height: number
+  /** How far the user turned the page since the last save, in degrees. */
+  rotation?: number
   /** When true, paragraph outlines are rendered and click-to-edit is
    *  armed. When false, the layer stays MOUNTED — cluster state and
    *  pending `_paragraphEdits` remain cached — but the outlines are
@@ -340,6 +435,8 @@ interface Props {
    *  because THIS layer (when mounted) covered them. Always-mount +
    *  prop-gated visibility avoids both. */
   active?: boolean
+  /** The page is the one being edited, whatever the tool. */
+  open?: boolean
   /** True after the sibling pdfjs canvas has painted the current
    *  pdfDoc. Used to hold post-save previews until the new saved
    *  pixels are actually visible. */
@@ -402,6 +499,13 @@ function writePendingEditsForPage(
   edits: ParagraphEdit[],
   options: { markDirty?: boolean } = {},
 ) {
+  // Leaving a paragraph commits its text once more. When nothing is different,
+  // a document that was just saved must not turn into an unsaved one.
+  const existing = readPendingEditsForPage(tabId, pageIndex)
+  if (sameEdits(existing, edits)) return
+  // A new text box nobody typed in yet is not worth saving.
+  const worthSaving = (e: ParagraphEdit) => !(isNewTextBoxEdit(e) && e.newText === '')
+  const changesFile = !sameEdits(existing.filter(worthSaving), edits.filter(worthSaving))
   useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({
     ...prev,
     pages: prev.pages.map((p) =>
@@ -410,16 +514,16 @@ function writePendingEditsForPage(
         : p,
     ),
   }))
-  // Mark dirty iff any page has pending edits.
-  const anyDirty = useFormatStore
-    .getState()
-    .data[tabId] != null
-  if (edits.length > 0 && options.markDirty !== false) {
-    useTabStore.getState().setTabDirty(tabId, true)
-  }
-  // If we just cleared the last edit, leave the dirty flag alone —
-  // other edit systems (Fabric, page rotates) might still be dirty.
-  void anyDirty
+  // Taking back the last edit counts as a change as well: the file may already
+  // have been saved with it.
+  if (changesFile && options.markDirty !== false) useTabStore.getState().setTabDirty(tabId, true)
+}
+
+/** Same edits, in any order. */
+function sameEdits(a: ParagraphEdit[], b: ParagraphEdit[]): boolean {
+  if (a.length !== b.length) return false
+  const byId = new Map(a.map((e) => [e.paragraphId, stableJson(e)]))
+  return b.every((e) => byId.get(e.paragraphId) === stableJson(e))
 }
 
 // Live reflow preview (Session 6 D1). Debounce keystroke-driven reflow
@@ -478,6 +582,7 @@ function writeLivePreviewEditsForPage(
   })
 }
 
+const TEXT_STYLE_CONTROLS = '[data-text-style-controls], [data-testid="font-picker-menu"]'
 const DEFAULT_PARAGRAPH_LINE_HEIGHT = 1.2
 const ADD_TEXT_BOX_DEFAULT_WIDTH = 220
 
@@ -486,7 +591,8 @@ type EditableParagraphBox = ParagraphBox & {
 }
 
 interface ParagraphCommitOptions {
-  clipToBbox?: boolean
+  /** The text no longer fits in its box on screen. */
+  overflows?: boolean
   /** Styled character runs read from the live editor. When the key is
    *  present, it replaces the edit's runs (undefined clears them, e.g. the
    *  user deleted all styled text); when absent, prior runs are preserved. */
@@ -517,7 +623,7 @@ function paragraphEditChangesStyleOrLayout(para: ParagraphBox, edit: ParagraphEd
   return (
     // Per-run styling lives in `runs`, not the flat fields, so the flat
     // diff below would miss it and drop a "bold just this word" edit.
-    editCarriesRunStyling(edit) ||
+    runsNeedOverlay(edit) ||
     !sameParagraphBbox(edit.bbox, para.bbox) ||
     Math.abs((edit.fontSize ?? para.fontSize) - para.fontSize) >= 0.01 ||
     normalizeHexColor(edit.color) !== normalizeHexColor(para.color) ||
@@ -530,6 +636,26 @@ function paragraphEditChangesStyleOrLayout(para: ParagraphBox, edit: ParagraphEd
     (edit.align !== undefined && edit.align !== 'left') ||
     (lineHeight !== undefined && Math.abs(lineHeight - DEFAULT_PARAGRAPH_LINE_HEIGHT) >= 0.01)
   )
+}
+
+/** The styled runs in the editor, or nothing when all of it looks the same. */
+function styledRunsIn(editorEl: HTMLElement, scale: number): StyledRun[] | undefined {
+  const runs = readStyledRuns(editorEl, scale)
+  return editCarriesRunStyling({ runs } as ParagraphEdit) ? runs : undefined
+}
+
+type CharStyle = Pick<StyledRun, 'bold' | 'italic' | 'underline' | 'strikethrough' | 'color' | 'fontSize'>
+
+/** The runs after the whole paragraph got a style, which replaces their own. */
+function runsWithout(runs: StyledRun[] | undefined, patch: Partial<CharStyle>): StyledRun[] | undefined {
+  const next = runs?.map((run) => {
+    const own = { ...run }
+    for (const field of ['bold', 'italic', 'underline', 'strikethrough', 'color', 'fontSize'] as const) {
+      if (patch[field] !== undefined) delete own[field]
+    }
+    return own
+  })
+  return next && editCarriesRunStyling({ runs: next } as ParagraphEdit) ? next : undefined
 }
 
 function paragraphEditHasMeaningfulChange(
@@ -545,6 +671,21 @@ function paragraphEditHasMeaningfulChange(
 
 function isNewTextBoxEdit(edit: ParagraphEdit): boolean {
   return (edit as ParagraphEdit & { isNewTextBox?: boolean }).isNewTextBox === true
+}
+
+function paragraphAfterSave(para: ParagraphBox, edit: ParagraphEdit): ParagraphBox {
+  const { dx, dy } = edit.positionDelta ?? { dx: 0, dy: 0 }
+  return {
+    ...para,
+    originalText: edit.newText,
+    bbox: { ...edit.bbox, x: edit.bbox.x + dx, y: edit.bbox.y + dy },
+    fontSize: edit.fontSize,
+    fontFamily: edit.fontFamily ?? para.fontFamily,
+    bold: edit.bold ?? para.bold,
+    italic: edit.italic ?? para.italic,
+    color: edit.color ?? para.color,
+    runs: edit.runs,
+  }
 }
 
 function syntheticParagraphFromEdit(edit: ParagraphEdit): EditableParagraphBox {
@@ -606,7 +747,7 @@ function expandPreviewMaskBbox(
 function previewMaskBboxForStyle(
   bbox: ParagraphBox['bbox'],
   pageSize: { w: number; h: number },
-  style: Pick<ParagraphEdit, 'underline' | 'strikethrough' | 'runs'>,
+  style: Pick<ParagraphEdit, 'underline' | 'strikethrough' | 'runs' | 'sourceRuns'>,
   fontSize: number,
 ): ParagraphBox['bbox'] {
   const decorated = paragraphStyleHasDecoration(style)
@@ -637,7 +778,9 @@ function hasOverlappingNeighbor(
   )
 }
 
-export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width, height, active = true, renderReady = true }: Props) {
+export default function EditableParagraphLayer({
+  tabId, pageIndex, pdfDoc, width: shownWidth, height: shownHeight, rotation = 0, active = true, open = true, renderReady = true,
+}: Props) {
   const [paragraphs, setParagraphs] = useState<ParagraphBox[]>([])
   // Items snapshot from the cluster call. Populated by the main
   // cluster effect so commit-time edits can carry pdfjs TextLayer
@@ -645,6 +788,14 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
   // Declared early so the cluster useEffect can reference it.
   const itemsRef = useRef<TextItem[]>([])
   const [basePageSize, setBasePageSize] = useState<{ w: number; h: number } | null>(null)
+  // The view the boxes are measured in, and the page as the file shows it. They
+  // differ only where all text lies on its side (pdfPageView.ts).
+  const [views, setViews] = useState<{ text: PageView; file: PageView } | null>(null)
+  const turn: Turn = views ? turnOf(views.file.rotation + rotation - views.text.rotation) : turnOf(rotation)
+  const rotationRef = useRef(rotation)
+  rotationRef.current = rotation
+  // This layer's own size. Where it is turned, so is the size on the screen.
+  const [width, height] = turn % 180 === 0 ? [shownWidth, shownHeight] : [shownHeight, shownWidth]
   const [activeId, setActiveId] = useState<string | null>(null)
   const lastActiveIdRef = useRef<string | null>(null)
   const [frontParagraphStack, setFrontParagraphStack] = useState<string[]>([])
@@ -692,7 +843,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
   const layerRef = useRef<HTMLDivElement>(null)
   // Format state for page count + tab-level access (for movePicker).
   const formatState = useFormatStore((s) => s.data[tabId] as PdfFormatState | undefined)
-  const totalPageCount = formatState?.pageCount ?? 0
+  const pagesInOrder = (formatState?.pages ?? []).filter((p) => !p.deleted).map((p) => p.pageIndex)
   const tool = useUIStore((s) => s.tool)
   const textOptions = useUIStore((s) => s.textOptions)
   const setTextOptions = useUIStore((s) => s.setTextOptions)
@@ -747,6 +898,9 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
       if (!el) return
       const target = e.target as Node | null
       if (target && el.contains(target)) return // click inside this layer — ignore
+      // The ribbon's font and style controls act on the open paragraph.
+      if (target instanceof Element && target.closest(TEXT_STYLE_CONTROLS)) return
+      if (target instanceof Element && target.closest(MOVE_BAR)) return
       setActiveId(null)
     }
     // Listen on both pointerdown (real user clicks) and click (covers
@@ -803,18 +957,19 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
       while (Date.now() - start < MAX_WAIT) {
         if (cancelled) return null
         const layer = layerRef.current
-        const sibling = layer?.parentElement?.querySelector('canvas') as HTMLCanvasElement | null
+        const sibling = layer?.closest('[data-page-display-index]')?.querySelector('canvas') as HTMLCanvasElement | null
         if (sibling && sibling.width > 0 && sibling.dataset.ready === '1') return sibling
         await new Promise((r) => setTimeout(r, 50))
       }
       // Timed out; use whatever canvas exists, accept potential inaccuracy.
       const layer = layerRef.current
-      return (layer?.parentElement?.querySelector('canvas') as HTMLCanvasElement | null) ?? null
+      return (layer?.closest('[data-page-display-index]')?.querySelector('canvas') as HTMLCanvasElement | null) ?? null
     }
 
     const runCluster = async () => {
       try {
         const res = await clusterParagraphs(pdfDoc, pageIndex)
+        const inFile = (await pdfDoc.getPage(pageIndex + 1)).getViewport({ scale: 1 })
         if (cancelled) return
         // Side-channel the items into itemsRef so commit-time edits
         // can carry the pdfjs TextLayer indices without us paying for
@@ -835,7 +990,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
               pdfBytes,
               pageIndex,
               res.paragraphs,
-              res.pageHeight,
+              res.view,
             )
             if (cancelled) return
             finalParagraphs = finalParagraphs.map((p) => {
@@ -858,7 +1013,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
               pdfBytes,
               pageIndex,
               finalParagraphs,
-              res.pageHeight,
+              res.view,
               res.items,
             )
             if (cancelled) return
@@ -880,10 +1035,14 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
         const canvas = await waitForCanvas()
         if (cancelled) return
         if (canvas && canvas.width > 0) {
-          finalParagraphs = sampleParagraphBackgrounds(canvas, finalParagraphs, res.pageWidth)
+          const onCanvas = turnOf(inFile.rotation + rotationRef.current - res.view.rotation)
+          finalParagraphs = sampleParagraphBackgrounds(
+            canvas, finalParagraphs, res.pageWidth, res.pageHeight, onCanvas,
+          )
         }
         setParagraphs(finalParagraphs)
         setBasePageSize({ w: res.pageWidth, h: res.pageHeight })
+        setViews({ text: res.view, file: inFile })
         setClusterDone(true)
       } catch (err) {
         // Surface but don't crash the page render — paragraphs just
@@ -975,7 +1134,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
       (e) => e.paragraphId === activeId,
     )
     const text = pending?.newText ?? para.originalText
-    const runs = pending?.runs ?? para.runs
+    const runs = pending ? pending.runs : para.runs
     pushParagraphMove(tabId, pageIndex, {
       paragraphId: para.id,
       fromPage: pageIndex,
@@ -1135,6 +1294,21 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
     })
   }, [renderReady, pageSavePreviewEdits, tabId, pageIndex])
 
+  // A save has just replaced the page these boxes were read from. Reading them
+  // again takes a moment. Until then, the boxes that were edited have to
+  // describe the saved page, or text typed now would look for the old wording.
+  useLayoutEffect(() => {
+    if (!pageSavePreviewEdits || pageSavePreviewEdits.length === 0) return
+    const saved = new Map(pageSavePreviewEdits.map((e) => [e.paragraphId, e]))
+    setParagraphs((prev) =>
+      prev.flatMap((p) => {
+        const edit = saved.get(p.id)
+        if (!edit) return [p]
+        return edit.newText === '' ? [] : [paragraphAfterSave(p, edit)]
+      }),
+    )
+  }, [pageSavePreviewEdits])
+
   const dirtyById = useMemo(
     () => new Map((pageEdits ?? []).map((e) => [e.paragraphId, e])),
     [pageEdits],
@@ -1224,10 +1398,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
       fontSize: pending?.fontSize ?? para.fontSize,
       color: pending?.color ?? para.color,
       fontFamily: pending?.fontFamily ?? para.fontFamily ?? 'Helvetica',
-      bold: pending?.bold ?? para.bold,
-      italic: pending?.italic ?? para.italic,
-      underline: pending?.underline ?? false,
-      strikethrough: pending?.strikethrough ?? false,
+      ...styleOfWholeText(pending ?? para),
       textAlign: pending?.align === 'justify' ? 'left' : pending?.align ?? 'left',
       lineHeight: (pending as { lineHeight?: number } | undefined)?.lineHeight ?? 1.2,
     })
@@ -1257,10 +1428,10 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
       const prevEdit = existing.find((e) => e.paragraphId === para.id)
       const align = overrideAlign ?? prevEdit?.align
       const positionDelta = prevEdit?.positionDelta
-      const clipToBbox = options?.clipToBbox ?? prevEdit?.clipToBbox === true
+      const baseBbox = prevEdit?.grownFrom ?? prevEdit?.bbox ?? para.bbox
       // Styled runs: an explicit `runs` key (even undefined) from the editor
       // replaces them; otherwise carry the prior runs forward through typing.
-      const runs = options && 'runs' in options ? options.runs : prevEdit?.runs
+      const runs = options && 'runs' in options ? options.runs : prevEdit ? prevEdit.runs : para.runs
       const itemOriginalTexts = para.itemIndices.map((idx) => itemsRef.current[idx]?.str ?? '')
       const draft: ParagraphEdit = {
         paragraphId: para.id,
@@ -1268,8 +1439,9 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
         // previous version kept only the sticky styleChanged flag here,
         // which could route plain text edits to overlay even after the
         // actual style values had returned to the paragraph defaults.
-        bbox: prevEdit?.bbox ?? para.bbox,
+        bbox: baseBbox,
         ...(prevEdit?.maskBbox ? { maskBbox: prevEdit.maskBbox } : {}),
+        sourceBbox: para.bbox,
         originalText: para.originalText,
         newText,
         fontSize: prevEdit?.fontSize ?? para.fontSize,
@@ -1302,7 +1474,6 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
         itemIndices: [...para.itemIndices],
         itemOriginalTexts,
         positionDelta,
-        ...(clipToBbox ? { clipToBbox: true } : {}),
         ...(prevEdit?.isNewTextBox ? { isNewTextBox: true } : {}),
         ...(prevEdit?.skipSourceMask ? { skipSourceMask: true } : {}),
         ...((prevEdit as { requiresOverlay?: boolean } | undefined)?.requiresOverlay
@@ -1312,30 +1483,24 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
           ? { lineHeight: (prevEdit as { lineHeight?: number }).lineHeight }
           : {}),
         ...(runs && runs.length > 0 ? { runs } : {}),
+        ...sourceLookOf(para),
       }
-      // Re-derive newText from runs + force overlay when the runs carry
-      // styling, so a "bold just this word" edit persists and renders.
       let synced = syncRunsToEdit(draft)
-      if (editCarriesRunStyling(synced)) {
-        const grown = growParagraphBboxForStyledText(para, synced, basePageSize)
-        if (!sameParagraphBbox(grown, synced.bbox)) {
-          synced = {
-            ...synced,
-            bbox: grown,
-            ...(synced.maskBbox ? {} : { maskBbox: para.bbox }),
-          }
-        }
+      let grown = baseBbox
+      if (!isRedrawnInRuns(synced)) {
+        const fit = growBoxForLongerText(para, synced, basePageSize)
+        grown = fit.bbox
+        if (fit.wrapAtWidth) synced = { ...synced, wrapAtWidth: fit.wrapAtWidth }
+      } else {
+        grown = growParagraphBboxForStyledText(para, synced, basePageSize)
       }
-      if (synced.clipToBbox && (autoLayoutTextEdits || synced.newText.includes('\n'))) {
-        const grown = growParagraphBboxForStyledText(para, synced, basePageSize)
-        if (!sameParagraphBbox(grown, synced.bbox)) {
-          synced = {
-            ...synced,
-            bbox: grown,
-            ...(synced.maskBbox ? {} : { maskBbox: para.bbox }),
-          }
+      if (!sameParagraphBbox(grown, baseBbox)) {
+        synced = {
+          ...synced,
+          bbox: grown,
+          grownFrom: baseBbox,
+          ...(synced.maskBbox ? {} : { maskBbox: para.bbox }),
         }
-        delete synced.clipToBbox
       }
       const grewDown =
         synced.bbox.y + synced.bbox.height > para.bbox.y + para.bbox.height + 0.01
@@ -1390,7 +1555,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
       const newDelta = isZero ? undefined : delta
       const newText = prevEdit?.newText ?? para.originalText
       const align = prevEdit?.align
-      const runs = prevEdit?.runs ?? para.runs
+      const runs = prevEdit ? prevEdit.runs : para.runs
       const itemOriginalTexts =
         prevEdit?.itemOriginalTexts ??
         para.itemIndices.map((idx) => itemsRef.current[idx]?.str ?? '')
@@ -1398,6 +1563,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
         paragraphId: para.id,
         bbox: prevEdit?.bbox ?? para.bbox,
         ...(prevEdit?.maskBbox ? { maskBbox: prevEdit.maskBbox } : {}),
+        sourceBbox: para.bbox,
         originalText: para.originalText,
         newText,
         fontSize: prevEdit?.fontSize ?? para.fontSize,
@@ -1424,7 +1590,8 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
         itemIndices: [...para.itemIndices],
         itemOriginalTexts,
         positionDelta: newDelta,
-        ...(prevEdit?.clipToBbox ? { clipToBbox: true } : {}),
+        ...(prevEdit?.wrapAtWidth ? { wrapAtWidth: prevEdit.wrapAtWidth } : {}),
+        ...(prevEdit?.grownFrom ? { grownFrom: prevEdit.grownFrom } : {}),
         ...(prevEdit?.isNewTextBox ? { isNewTextBox: true } : {}),
         ...(prevEdit?.skipSourceMask ? { skipSourceMask: true } : {}),
         ...((prevEdit as { requiresOverlay?: boolean } | undefined)?.requiresOverlay
@@ -1434,9 +1601,10 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
           ? { lineHeight: (prevEdit as { lineHeight?: number }).lineHeight }
           : {}),
         ...(runs ? { runs } : {}),
+        ...sourceLookOf(para),
       }
       let synced = syncRunsToEdit(draft)
-      if (editCarriesRunStyling(synced)) {
+      if (isRedrawnInRuns(synced)) {
         const grown = growParagraphBboxForStyledText(para, synced, basePageSize)
         if (!sameParagraphBbox(grown, synced.bbox)) {
           synced = {
@@ -1516,6 +1684,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
       const itemOriginalTexts =
         prev?.itemOriginalTexts ??
         para.itemIndices.map((idx) => itemsRef.current[idx]?.str ?? '')
+      const runs = runsWithout(prev ? prev.runs : para.runs, patch)
       const merged: ParagraphEdit = {
         paragraphId: para.id,
         // Preserve a prior resize through subsequent style edits.
@@ -1524,6 +1693,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
         // dimensions. patch.bbox below still wins for fresh resizes.
         bbox: prev?.bbox ?? para.bbox,
         ...(prev?.maskBbox ? { maskBbox: prev.maskBbox } : {}),
+        sourceBbox: para.bbox,
         originalText: para.originalText,
         newText: prev?.newText ?? para.originalText,
         fontSize: prev?.fontSize ?? para.fontSize,
@@ -1550,15 +1720,17 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
         itemIndices: [...para.itemIndices],
         itemOriginalTexts,
         positionDelta: prev?.positionDelta,
-        ...(prev?.clipToBbox ? { clipToBbox: true } : {}),
+        // A new size or style sets the box itself, so typing starts from that one.
+        ...(prev?.grownFrom && !patch.bbox && !paragraphStylePatchNeedsAutoGrow(patch)
+          ? { grownFrom: prev.grownFrom, wrapAtWidth: prev.wrapAtWidth }
+          : {}),
         ...(prev?.isNewTextBox ? { isNewTextBox: true } : {}),
         ...(prev?.skipSourceMask ? { skipSourceMask: true } : {}),
         ...((prev as { requiresOverlay?: boolean } | undefined)?.requiresOverlay
           ? { requiresOverlay: true }
           : {}),
-        // Preserve per-run styling through whole-box patches; `patch` may
-        // still override (e.g. runs:undefined to clear).
-        ...(prev?.runs ? { runs: prev.runs } : {}),
+        ...(runs ? { runs } : {}),
+        ...sourceLookOf(para),
         ...patch,
       }
       if (patch.bbox && !sameParagraphBbox(patch.bbox, para.bbox)) {
@@ -1678,12 +1850,19 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
           live.addRange(saved.range)
         } catch { /* stale range — fall through to whole-box */ }
       }
+      const before = readPendingEditsForPage(tabId, pageIndex).find((e) => e.paragraphId === para.id)
+      const isLine = attr === 'underline' || attr === 'strikethrough'
+      const wasOnBox = !!el && isLine && before?.[attr] === true && giveLineToWords(el, attr, scale)
       const applied = el ? formatSelection(el, attr, value, scale) : false
+      if (applied && el && wasOnBox) {
+        updateFieldOnEdit(para, { [attr]: false, runs: styledRunsIn(el, scale), requiresOverlay: true })
+        return
+      }
       if (applied && el) {
-        const rawRuns = readStyledRuns(el, scale)
-        const runs = editCarriesRunStyling({ runs: rawRuns } as ParagraphEdit) ? rawRuns : undefined
         const newText = readMultilineText(el)
-        commitEdit(para, newText, undefined, { runs, clipToBbox: elementHasOverflow(el) })
+        commitEdit(para, newText, undefined, {
+          runs: styledRunsIn(el, scale), overflows: elementHasOverflow(el),
+        })
         const sel = window.getSelection()
         if (sel && sel.rangeCount > 0 && !sel.getRangeAt(0).collapsed) {
           savedSelectionRef.current = { paragraphId: para.id, range: sel.getRangeAt(0).cloneRange() }
@@ -1707,6 +1886,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
     const onParagraphStyle = (event: Event) => {
       const detail = (event as CustomEvent<Partial<ParagraphEdit>>).detail
       if (!detail || typeof detail !== 'object') return
+      if (!open) return
       const toolbarInteractionAt =
         (window as Window & { __openSatchelTextToolbarPointerAt?: number })
           .__openSatchelTextToolbarPointerAt ?? 0
@@ -1740,11 +1920,6 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
         patch.fontFamily = detail.fontFamily
         patch.requiresOverlay = true
       }
-      if ('customFontId' in detail) {
-        patch.customFontId =
-          typeof detail.customFontId === 'string' ? detail.customFontId : undefined
-        patch.requiresOverlay = true
-      }
       if (typeof detail.align === 'string') patch.align = detail.align
       if (typeof (detail as { lineHeight?: unknown }).lineHeight === 'number') {
         patch.lineHeight = (detail as { lineHeight: number }).lineHeight
@@ -1765,7 +1940,23 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
     return () => {
       window.removeEventListener(PARAGRAPH_STYLE_EVENT, onParagraphStyle as EventListener)
     }
-  }, [activeId, bringParagraphToFront, renderParagraphs, updateFieldOnEdit])
+  }, [activeId, open, applyCharStyle, bringParagraphToFront, renderParagraphs, updateFieldOnEdit])
+
+  // Another page is being edited now, so the ribbon no longer means this one.
+  useEffect(() => {
+    if (open) return
+    lastActiveIdRef.current = null
+    savedSelectionRef.current = null
+  }, [open])
+
+  // This page was opened by a click, which was meant for the text under it.
+  useEffect(() => {
+    if (!active || !(clusterDone || tool === 'text')) return
+    const at = takePageClick(layerRef.current)
+    const target = at && document.elementFromPoint(at.x, at.y)
+    if (!target || !layerRef.current?.contains(target)) return
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: at.x, clientY: at.y }))
+  }, [active, clusterDone, tool, paragraphs])
 
   const placeNewTextBox = useCallback((
     e: { target: EventTarget | null; currentTarget: HTMLDivElement; clientX: number; clientY: number },
@@ -1775,8 +1966,9 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
     const rect = e.currentTarget.getBoundingClientRect()
     const pageW = basePageSize?.w ?? (width / Math.max(scale, 0.0001))
     const pageH = basePageSize?.h ?? (height / Math.max(scale, 0.0001))
-    const rawX = (e.clientX - rect.left) / Math.max(scale, 0.0001)
-    const rawY = (e.clientY - rect.top) / Math.max(scale, 0.0001)
+    const clicked = pointInLayer(e.clientX - rect.left, e.clientY - rect.top, turn, width, height)
+    const rawX = clicked.x / Math.max(scale, 0.0001)
+    const rawY = clicked.y / Math.max(scale, 0.0001)
     const fontSize = Math.max(1, textOptions.fontSize ?? 16)
     const lineHeight = Math.max(0.5, textOptions.lineHeight ?? DEFAULT_PARAGRAPH_LINE_HEIGHT)
     const boxWidth = Math.max(80, Math.min(ADD_TEXT_BOX_DEFAULT_WIDTH, pageW - rawX))
@@ -1823,6 +2015,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
     basePageSize,
     width,
     height,
+    turn,
     scale,
     textOptions,
     pageIndex,
@@ -1833,21 +2026,23 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
 
   const markParagraphForRedaction = useCallback(
     (para: ParagraphBox, displayBbox: ParagraphBox['bbox'], delta: { dx: number; dy: number }) => {
+      const shown = boxOnScreen({
+        x: (displayBbox.x + delta.dx) * scale,
+        y: (displayBbox.y + delta.dy) * scale,
+        width: displayBbox.width * scale,
+        height: displayBbox.height * scale,
+      }, turn, width, height)
       stageElementRedactionMark({
         tabId,
         pageIndex,
         targetId: redactionMarkTargetId('paragraph', pageIndex, para.id),
-        rect: {
-          left: (displayBbox.x + delta.dx) * scale,
-          top: (displayBbox.y + delta.dy) * scale,
-          width: displayBbox.width * scale,
-          height: displayBbox.height * scale,
-        },
-        pageWidth: width,
-        pageHeight: height,
+        rect: { left: shown.x, top: shown.y, width: shown.width, height: shown.height },
+        pageWidth: shownWidth,
+        pageHeight: shownHeight,
+        zoom: scale,
       })
     },
-    [tabId, pageIndex, scale, width, height],
+    [tabId, pageIndex, scale, width, height, shownWidth, shownHeight, turn],
   )
 
   /** Commit a resize. Constrained to grow-only (newBbox.width/height
@@ -1901,7 +2096,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
   })
 
   const engineSkipBboxes = useMemo(() => {
-    if (!basePageSize) return []
+    if (!basePageSize || !views) return []
     const pending = (pageEdits ?? []).filter((edit) => !edit.skipSourceMask)
     const shouldSkipMoveSourceMask = (edit: ParagraphEdit): boolean => {
       const delta = edit.positionDelta
@@ -1914,7 +2109,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
       .filter((edit) => !shouldSkipMoveSourceMask(edit))
       .map((edit) => skipBboxFromParagraphBbox(
         expandPreviewMaskBbox(edit.maskBbox ?? edit.bbox, basePageSize),
-        basePageSize.h,
+        views.text,
       ))
     // Also include the currently-active paragraph so the engine renders
     // the stripped background BEFORE the first keystroke — removes the
@@ -1936,7 +2131,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
               activePara,
               activePara.fontSize,
             ),
-            basePageSize.h,
+            views.text,
           ),
         )
       }
@@ -1944,11 +2139,11 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
     if (movePreviewRegion) {
       bboxes.push(skipBboxFromParagraphBbox(
         expandPreviewMaskBbox(movePreviewRegion.bbox, basePageSize),
-        basePageSize.h,
+        views.text,
       ))
     }
     return bboxes
-  }, [pageEdits, basePageSize, activeId, renderParagraphs, movePreviewRegion])
+  }, [pageEdits, basePageSize, views, activeId, renderParagraphs, movePreviewRegion])
 
   const enginePreviewRegions = useMemo(() => {
     if (!basePageSize) return []
@@ -2055,6 +2250,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
   // sees the in-memory state.
   const stripFilePath = useTabStore((s) => s.tabs.find((t) => t.id === tabId)?.filePath)
   const stripIsDirty = useTabStore((s) => s.tabs.find((t) => t.id === tabId)?.isDirty ?? false)
+  const diskIsNewer = formatState?._diskIsNewer === true
   const { pngUrl: engineStripPngUrl, loading: engineStripLoading } = useEngineStrippedRender({
     pdfBytes,
     pageIndex,
@@ -2068,7 +2264,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
     // paragraphs or opens a new tab.
     debounceMs: 30,
     filePath: stripFilePath,
-    isDirty: stripIsDirty,
+    isDirty: stripIsDirty || diskIsNewer,
   })
 
   const orderedParagraphs = useMemo(() => {
@@ -2089,7 +2285,13 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
 
   const topParagraphId = frontParagraphStack[frontParagraphStack.length - 1] ?? null
 
-  return (
+  // The preview picture shows the page as the file does. Here it lies the way
+  // the boxes do.
+  const pictureWidth = (views?.file.width ?? 0) * engineRenderScale
+  const pictureHeight = (views?.file.height ?? 0) * engineRenderScale
+  const pictureTurn = views ? turnOf(views.text.rotation - views.file.rotation) : 0
+
+  const boxes = (
     <>
       {enginePreviewRegions.map((region, i) => {
         const bbox = region.bbox
@@ -2105,7 +2307,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
               width: bbox.width * engineRenderScale,
               height: bbox.height * engineRenderScale,
               overflow: 'hidden',
-              zIndex: 4,
+              zIndex: active ? 4 : 0,
               pointerEvents: 'none',
               contain: 'layout paint',
               background: showFallback ? (region.backgroundColor ?? '#ffffff') : 'transparent',
@@ -2120,9 +2322,11 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
                   position: 'absolute',
                   left: -bbox.x * engineRenderScale,
                   top: -bbox.y * engineRenderScale,
-                  width,
-                  height,
+                  width: pictureWidth,
+                  height: pictureHeight,
+                  maxWidth: 'none',
                   userSelect: 'none',
+                  ...(pictureTurn ? turnedStyle(pictureTurn, pictureWidth, pictureHeight) : {}),
                 }}
               />
             )}
@@ -2142,7 +2346,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
               width: bbox.width * engineRenderScale,
               height: bbox.height * engineRenderScale,
               overflow: 'hidden',
-              zIndex: 4,
+              zIndex: active ? 4 : 0,
               pointerEvents: 'none',
               contain: 'layout paint',
               background: region.backgroundColor ?? '#ffffff',
@@ -2153,7 +2357,7 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
               const redrawBbox = pending?.bbox ?? p.bbox
               const text = pending?.newText ?? p.originalText
               const fontSize = pending?.fontSize ?? p.fontSize
-              const fontFamily = pending?.fontFamily ?? p.fontFamily ?? FALLBACK_FONT_STACK
+              const fontFamily = screenFontFamily(pending?.fontFamily ?? p.fontFamily ?? FALLBACK_FONT_STACK)
               const color = pending?.color ?? p.color
               const lineHeight = (pending as { lineHeight?: number } | undefined)?.lineHeight ?? 1.2
               return (
@@ -2183,6 +2387,202 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
           </div>
         )
       })}
+      <div
+      ref={layerRef}
+      onClick={placeNewTextBox}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width,
+        height,
+        zIndex: active ? 5 : 0,
+        // Container is transparent by default; individual ParagraphEditor
+        // boxes each enable their own pointer-events when `active` is
+        // true. When the layer itself is inactive (tool !== 'edit_text'
+        // in modeless terms) only the edited paragraphs are there, to be
+        // seen — cluster state stays cached in React state so switching
+        // back is instant.
+        pointerEvents: active && tool === 'text' ? 'auto' : 'none',
+        cursor: tool === 'text' ? 'text' : 'default',
+      }}
+      data-testid="editable-paragraph-layer"
+      data-active={active ? '1' : '0'}
+    >
+      {orderedParagraphs.filter((p) => active || pendingById.has(p.id)).map((p) => {
+        const pending = pendingById.get(p.id)
+        const isDirty = dirtyById.has(p.id)
+        const isSavedPreview = savedPreviewById.has(p.id)
+        const text = pending?.newText ?? p.originalText
+        const committedDelta = pending?.positionDelta ?? { dx: 0, dy: 0 }
+        const currentFontSize = pending?.fontSize ?? p.fontSize
+        const currentColor = pending?.color ?? p.color
+        const currentFontFamily = pending?.fontFamily ?? p.fontFamily ?? 'Helvetica'
+        const currentBold = pending?.bold ?? p.bold
+        const currentItalic = pending?.italic ?? p.italic
+        const currentUnderline = pending?.underline ?? false
+        const currentStrikethrough = pending?.strikethrough ?? false
+        // ParagraphBox doesn't carry lineHeight today (originals come
+        // from pdfjs item heights, not from the source PDF's TL); the
+        // pending entry tracks user overrides. Default 1.2 mirrors
+        // browsers / Word.
+        const currentLineHeight = (pending as { lineHeight?: number } | undefined)?.lineHeight ?? 1.2
+        const redactionTargetId = redactionMarkTargetId('paragraph', pageIndex, p.id)
+        const isRedactionMarked = fabricJsonHasRedactionMarkForTarget(pageFabricJSON, redactionTargetId)
+        return (
+          <ParagraphEditor
+            key={p.id}
+            paragraph={p}
+            scale={scale}
+            pageWidth={basePageSize?.w ?? 0}
+            pageHeight={basePageSize?.h ?? 0}
+            turn={turn}
+            viewOnly={!active}
+            active={active && activeId === p.id}
+            isFront={topParagraphId === p.id}
+            isEdited={!!pending}
+            isDirty={isDirty}
+            isSavedPreview={isSavedPreview}
+            displayBbox={pending?.bbox ?? p.bbox}
+            keepsLines={
+              !pending?.isNewTextBox && !pending?.wrapAtWidth &&
+              (pending?.bbox ?? p.bbox).width >= p.bbox.width - 0.5
+            }
+            initialText={text}
+            initialRuns={pending ? pending.runs : p.runs}
+            wholeStyle={styleOfWholeText(pending ?? p)}
+            currentAlign={pending?.align ?? 'left'}
+            committedDelta={committedDelta}
+            currentFontSize={currentFontSize}
+            currentColor={currentColor}
+            currentFontFamily={currentFontFamily}
+            currentLineHeight={currentLineHeight}
+            displayLineHeight={pending?.lineHeight ?? Math.min(1.2, sourceLookOf(p).sourceLineHeight ?? 1.2)}
+            currentBold={currentBold}
+            currentItalic={currentItalic}
+            currentUnderline={currentUnderline}
+            currentStrikethrough={currentStrikethrough}
+            markRedactionMode={tool === 'mark_redaction'}
+            isRedactionMarked={isRedactionMarked}
+            onMarkRedaction={() => markParagraphForRedaction(p, pending?.bbox ?? p.bbox, committedDelta)}
+            onActivate={() => {
+              // While linkingMode is on, paragraph clicks ADD frames
+              // to the in-progress chain instead of activating for
+              // edit. User clicks End chain to finalize (writes
+              // _linkedChains) or Cancel to discard.
+              if (linkingMode) {
+                addFrameToLinkChain(p)
+                return
+              }
+              bringParagraphToFront(p.id)
+              setActiveId(p.id)
+            }}
+            onBringToFront={() => bringParagraphToFront(p.id)}
+            onDeactivate={() => setActiveId(null)}
+            onCommit={(newText, options) => commitEdit(p, newText, undefined, options)}
+            onAlign={(align) => setParagraphAlign(p, align)}
+            onMove={(delta) => commitMove(p, delta)}
+            onMovePreview={(bbox) => {
+              const sourceMaskBbox = basePageSize
+                ? previewMaskBboxForStyle(
+                  bbox,
+                  basePageSize,
+                  pending ?? p,
+                  currentFontSize,
+                )
+                : bbox
+              if (hasOverlappingNeighbor(sourceMaskBbox, p.id, renderParagraphs)) {
+                setMovePreviewRegion(null)
+                return
+              }
+              setMovePreviewRegion({
+                bbox: sourceMaskBbox,
+                backgroundColor: p.backgroundColor ?? '#ffffff',
+                preferSolidMask: true,
+              })
+            }}
+            onMovePreviewEnd={() => setMovePreviewRegion(null)}
+            onSuppressNextLayerClick={suppressNextLayerClickAfterDrag}
+            onCrossPageDrop={async (toPage, dropped) => {
+              // True drag-and-drop across pages: emit a ParagraphMove
+              // that lands centered at the drop point on the
+              // destination page. Save expands this into a (mask
+              // source + draw at toBbox) edit pair.
+              const view = await textViewOf(pdfDoc, toPage)
+              const target = (useFormatStore.getState().data[tabId] as PdfFormatState | undefined)?.pages
+                .find((page) => page.pageIndex === toPage)
+              const inFile = (await pdfDoc.getPage(toPage + 1)).rotate
+              const targetTurn = turnOf(inFile + (target?.rotation ?? 0) - view.rotation)
+              const center = pointInLayer(dropped.x, dropped.y, targetTurn, view.width, view.height)
+              const { width: boxWidth, height: boxHeight } = dropped
+              const toBbox = {
+                x: center.x - boxWidth / 2,
+                y: center.y - boxHeight / 2,
+                width: boxWidth,
+                height: boxHeight,
+              }
+              const pending = readPendingEditsForPage(tabId, pageIndex).find(
+                (e) => e.paragraphId === p.id,
+              )
+              const text = pending?.newText ?? p.originalText
+              const runs = pending ? pending.runs : p.runs
+              pushParagraphMove(tabId, pageIndex, {
+                paragraphId: p.id,
+                fromPage: pageIndex,
+                toPage,
+                fromBbox: { ...p.bbox },
+                toBbox,
+                text,
+                fontSize: p.fontSize,
+                fontFamily: p.fontFamily,
+                bold: p.bold,
+                italic: p.italic,
+                color: p.color,
+                backgroundColor: p.backgroundColor,
+                ...(runs ? { runs } : {}),
+              })
+              // Clear the activeId so the source-page editor doesn't
+              // keep showing a stale active state for a paragraph
+              // that's now visually on another page.
+              setActiveId(null)
+              setFrontParagraphStack((prev) => prev.filter((id) => id !== p.id))
+            }}
+            pageIndexForDrag={pageIndex}
+            onFontSize={(size) => applyCharStyle(p, 'fontSize', size)}
+            onColor={(hex) => applyCharStyle(p, 'color', hex)}
+            onFontFamily={(ff) => setParagraphFontFamily(p, ff)}
+            onLineHeight={(lh) => setParagraphLineHeight(p, lh)}
+            onBold={(bold) => applyCharStyle(p, 'bold', bold)}
+            onItalic={(italic) => applyCharStyle(p, 'italic', italic)}
+            onUnderline={(underline) => applyCharStyle(p, 'underline', underline)}
+            onStrikethrough={(strikethrough) => applyCharStyle(p, 'strikethrough', strikethrough)}
+            onResize={(newBbox) => commitResize(p, newBbox)}
+          />
+        )
+      })}
+      </div>
+    </>
+  )
+
+  return (
+    <>
+      {turn === 0 ? boxes : (
+        <div
+          data-testid="turned-paragraph-layer"
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width,
+            height,
+            zIndex: active ? 5 : 0,
+            pointerEvents: 'none',
+            ...turnedStyle(turn, width, height),
+          }}
+        >
+          {boxes}
+        </div>
+      )}
       {active && tool === 'edit_text' && clusterDone && paragraphs.length === 0 && (
         // Empty state: page has no extractable text.
         // Centered prompt with "Run OCR + edit" button. Uses the OCR
@@ -2194,8 +2594,8 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
             position: 'absolute',
             top: 0,
             left: 0,
-            width,
-            height,
+            width: shownWidth,
+            height: shownHeight,
             zIndex: 5,
             display: 'flex',
             alignItems: 'center',
@@ -2330,21 +2730,23 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
                   cursor: 'pointer',
                 }}
               >Move to page…</button>
-              <button
-                type="button"
-                onClick={startLinkChain}
-                data-testid="link-start"
-                style={{
-                  padding: '2px 8px',
-                  background: '#475569',
-                  color: '#fff',
-                  border: 'none',
-                  borderRadius: 3,
-                  fontSize: 11,
-                  cursor: 'pointer',
-                }}
-              >Start chain</button>
-              {movePickerOpen && totalPageCount > 1 && (
+              {TEXT_CHAINS_READY && (
+                <button
+                  type="button"
+                  onClick={startLinkChain}
+                  data-testid="link-start"
+                  style={{
+                    padding: '2px 8px',
+                    background: '#475569',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: 3,
+                    fontSize: 11,
+                    cursor: 'pointer',
+                  }}
+                >Start chain</button>
+              )}
+              {movePickerOpen && pagesInOrder.length > 1 && (
                 <select
                   data-testid="move-page-select"
                   defaultValue=""
@@ -2363,173 +2765,26 @@ export default function EditableParagraphLayer({ tabId, pageIndex, pdfDoc, width
                   }}
                 >
                   <option value="" disabled>page…</option>
-                  {Array.from({ length: totalPageCount }, (_, i) => i)
-                    .filter((i) => i !== pageIndex)
-                    .map((i) => (
-                      <option key={i} value={i}>{i + 1}</option>
-                    ))}
+                  {pagesInOrder.map((index, i) => (index === pageIndex || index < 0 ? null : (
+                    <option key={i} value={index}>{i + 1}</option>
+                  )))}
                 </select>
               )}
             </>
           )}
         </div>
       )}
-      <div
-      ref={layerRef}
-      onClick={placeNewTextBox}
-      style={{
-        position: 'absolute',
-        top: 0,
-        left: 0,
-        width,
-        height,
-        zIndex: 5,
-        // Container is transparent by default; individual ParagraphEditor
-        // boxes each enable their own pointer-events when `active` is
-        // true. When the layer itself is inactive (tool !== 'edit_text'
-        // in modeless terms) we short-circuit by rendering no children —
-        // cluster state stays cached in React state so switching back
-        // is instant.
-        pointerEvents: tool === 'text' ? 'auto' : 'none',
-        cursor: tool === 'text' ? 'text' : 'default',
-      }}
-      data-testid="editable-paragraph-layer"
-      data-active={active ? '1' : '0'}
-    >
-      {active && orderedParagraphs.map((p) => {
-        const pending = pendingById.get(p.id)
-        const isDirty = dirtyById.has(p.id)
-        const isSavedPreview = savedPreviewById.has(p.id)
-        const text = pending?.newText ?? p.originalText
-        const committedDelta = pending?.positionDelta ?? { dx: 0, dy: 0 }
-        const currentFontSize = pending?.fontSize ?? p.fontSize
-        const currentColor = pending?.color ?? p.color
-        const currentFontFamily = pending?.fontFamily ?? p.fontFamily ?? 'Helvetica'
-        const currentBold = pending?.bold ?? p.bold
-        const currentItalic = pending?.italic ?? p.italic
-        const currentUnderline = pending?.underline ?? false
-        const currentStrikethrough = pending?.strikethrough ?? false
-        // ParagraphBox doesn't carry lineHeight today (originals come
-        // from pdfjs item heights, not from the source PDF's TL); the
-        // pending entry tracks user overrides. Default 1.2 mirrors
-        // browsers / Word.
-        const currentLineHeight = (pending as { lineHeight?: number } | undefined)?.lineHeight ?? 1.2
-        const redactionTargetId = redactionMarkTargetId('paragraph', pageIndex, p.id)
-        const isRedactionMarked = fabricJsonHasRedactionMarkForTarget(pageFabricJSON, redactionTargetId)
-        return (
-          <ParagraphEditor
-            key={p.id}
-            paragraph={p}
-            scale={scale}
-            pageWidth={basePageSize?.w ?? 0}
-            pageHeight={basePageSize?.h ?? 0}
-            active={activeId === p.id}
-            isFront={topParagraphId === p.id}
-            isEdited={!!pending}
-            isDirty={isDirty}
-            isSavedPreview={isSavedPreview}
-            displayBbox={pending?.bbox ?? p.bbox}
-            initialText={text}
-            initialRuns={pending?.runs ?? p.runs}
-            currentAlign={pending?.align ?? 'left'}
-            committedDelta={committedDelta}
-            currentFontSize={currentFontSize}
-            currentColor={currentColor}
-            currentFontFamily={currentFontFamily}
-            currentLineHeight={currentLineHeight}
-            currentBold={currentBold}
-            currentItalic={currentItalic}
-            currentUnderline={currentUnderline}
-            currentStrikethrough={currentStrikethrough}
-            markRedactionMode={tool === 'mark_redaction'}
-            isRedactionMarked={isRedactionMarked}
-            onMarkRedaction={() => markParagraphForRedaction(p, pending?.bbox ?? p.bbox, committedDelta)}
-            onActivate={() => {
-              // While linkingMode is on, paragraph clicks ADD frames
-              // to the in-progress chain instead of activating for
-              // edit. User clicks End chain to finalize (writes
-              // _linkedChains) or Cancel to discard.
-              if (linkingMode) {
-                addFrameToLinkChain(p)
-                return
-              }
-              bringParagraphToFront(p.id)
-              setActiveId(p.id)
-            }}
-            onBringToFront={() => bringParagraphToFront(p.id)}
-            onDeactivate={() => setActiveId(null)}
-            onCommit={(newText, options) => commitEdit(p, newText, undefined, options)}
-            onAlign={(align) => setParagraphAlign(p, align)}
-            onMove={(delta) => commitMove(p, delta)}
-            onMovePreview={(bbox) => {
-              const sourceMaskBbox = basePageSize
-                ? previewMaskBboxForStyle(
-                  bbox,
-                  basePageSize,
-                  pending ?? p,
-                  currentFontSize,
-                )
-                : bbox
-              if (hasOverlappingNeighbor(sourceMaskBbox, p.id, renderParagraphs)) {
-                setMovePreviewRegion(null)
-                return
-              }
-              setMovePreviewRegion({
-                bbox: sourceMaskBbox,
-                backgroundColor: p.backgroundColor ?? '#ffffff',
-                preferSolidMask: true,
-              })
-            }}
-            onMovePreviewEnd={() => setMovePreviewRegion(null)}
-            onSuppressNextLayerClick={suppressNextLayerClickAfterDrag}
-            onCrossPageDrop={(toPage, toBbox) => {
-              // True drag-and-drop across pages: emit a ParagraphMove
-              // that lands centered at the drop point on the
-              // destination page. Save expands this into a (mask
-              // source + draw at toBbox) edit pair.
-              const pending = readPendingEditsForPage(tabId, pageIndex).find(
-                (e) => e.paragraphId === p.id,
-              )
-              const text = pending?.newText ?? p.originalText
-              const runs = pending?.runs ?? p.runs
-              pushParagraphMove(tabId, pageIndex, {
-                paragraphId: p.id,
-                fromPage: pageIndex,
-                toPage,
-                fromBbox: { ...p.bbox },
-                toBbox,
-                text,
-                fontSize: p.fontSize,
-                fontFamily: p.fontFamily,
-                bold: p.bold,
-                italic: p.italic,
-                color: p.color,
-                backgroundColor: p.backgroundColor,
-                ...(runs ? { runs } : {}),
-              })
-              // Clear the activeId so the source-page editor doesn't
-              // keep showing a stale active state for a paragraph
-              // that's now visually on another page.
-              setActiveId(null)
-              setFrontParagraphStack((prev) => prev.filter((id) => id !== p.id))
-            }}
-            pageIndexForDrag={pageIndex}
-            onFontSize={(size) => applyCharStyle(p, 'fontSize', size)}
-            onColor={(hex) => applyCharStyle(p, 'color', hex)}
-            onFontFamily={(ff) => setParagraphFontFamily(p, ff)}
-            onLineHeight={(lh) => setParagraphLineHeight(p, lh)}
-            onBold={(bold) => applyCharStyle(p, 'bold', bold)}
-            onItalic={(italic) => applyCharStyle(p, 'italic', italic)}
-            onUnderline={(underline) => applyCharStyle(p, 'underline', underline)}
-            onStrikethrough={(strikethrough) => applyCharStyle(p, 'strikethrough', strikethrough)}
-            onResize={(newBbox) => commitResize(p, newBbox)}
-          />
-        )
-      })}
-      </div>
     </>
   )
 }
+
+/** Saving a chain drops the text that does not fit its boxes, so there is no
+ *  button for it until that is solved. */
+const TEXT_CHAINS_READY: boolean = false
+
+const MOVE_BAR = '[data-testid="paragraph-move-link-bar"]'
+/** Going to one of these does not end the editing of a paragraph. */
+const TEXT_TOOLS = `[data-testid="paragraph-context-toolbar"], [data-group-label="Text"], ${MOVE_BAR}`
 
 interface ParagraphEditorProps {
   paragraph: ParagraphBox
@@ -2538,6 +2793,12 @@ interface ParagraphEditorProps {
    *  the box can't be dragged fully off the page. */
   pageWidth: number
   pageHeight: number
+  /** How far the layer is turned on the screen. */
+  turn: Turn
+  /** Shows what was edited, under the annotations, and can't be used. */
+  viewOnly: boolean
+  /** The save keeps every line on one line, so the screen has to as well. */
+  keepsLines: boolean
   active: boolean
   isFront: boolean
   isEdited: boolean
@@ -2548,6 +2809,8 @@ interface ParagraphEditorProps {
   /** Styled character runs for the current edit, if any. When present the
    *  editor seeds rich (per-span) HTML instead of plain text. */
   initialRuns?: StyledRun[]
+  /** What the toolbar shows as on: styles that all of the text has. */
+  wholeStyle: ReturnType<typeof styleOfWholeText>
   currentAlign: TextAlign
   /** Committed drag offset from the store (in viewport units). Live drag
    *  additions are layered on top while the pointer is down. */
@@ -2564,10 +2827,10 @@ interface ParagraphEditorProps {
   /** Cross-page drop: pointer-up landed on a DIFFERENT page than
    *  this paragraph's source page. The handler emits a
    *  ParagraphMove instead of a positionDelta so the saved PDF
-   *  shows the paragraph on the destination page. toBbox is in
-   *  viewport (scale=1) coords on the destination page, centered
-   *  at the drop point. */
-  onCrossPageDrop?: (toPageIndex: number, toBbox: { x: number; y: number; width: number; height: number }) => void
+   *  shows the paragraph on the destination page. `x` and `y` are the
+   *  drop point from the top left of that page as it is on the screen,
+   *  at scale 1; `width` and `height` are the paragraph's. */
+  onCrossPageDrop?: (toPageIndex: number, dropped: { x: number; y: number; width: number; height: number }) => void
   /** Source page index — used by the cross-page drop detection to
    *  filter out same-page drops. Passed in from EditableParagraphLayer. */
   pageIndexForDrag: number
@@ -2580,6 +2843,8 @@ interface ParagraphEditorProps {
    *  Defaults to 'Helvetica' / 1.2 if the paragraph has no override. */
   currentFontFamily: string
   currentLineHeight: number
+  /** Lines that are close together on the page stay so, or the box cuts some off. */
+  displayLineHeight: number
   currentBold: boolean
   currentItalic: boolean
   currentUnderline: boolean
@@ -2613,19 +2878,34 @@ function elementHasOverflow(el: HTMLElement): boolean {
   )
 }
 
+/** How wide the box has to be for no line to break, in CSS pixels. */
+function widestLine(el: HTMLElement): number {
+  const { whiteSpace, width } = el.style
+  el.style.whiteSpace = 'pre'
+  el.style.width = '0px'
+  const widest = el.scrollWidth
+  el.style.whiteSpace = whiteSpace
+  el.style.width = width
+  return widest + 1
+}
+
 function ParagraphEditor({
   paragraph,
   scale,
   pageWidth,
   pageHeight,
+  turn,
+  viewOnly,
   active,
   isFront,
   isEdited,
   isDirty,
   isSavedPreview,
   displayBbox,
+  keepsLines,
   initialText,
   initialRuns,
+  wholeStyle,
   currentAlign,
   committedDelta,
   onActivate,
@@ -2645,6 +2925,7 @@ function ParagraphEditor({
   onColor,
   currentFontFamily,
   currentLineHeight,
+  displayLineHeight,
   currentBold,
   currentItalic,
   currentUnderline,
@@ -2664,22 +2945,19 @@ function ParagraphEditor({
   // Shadow state so we don't rewrite the div on every commit (would reset
   // caret). We only seed it when (paragraph,initialText) changes.
   const seededRef = useRef<string>('')
-  const editStartTextRef = useRef(initialText)
+  const editStartRef = useRef({ text: initialText, runs: initialRuns })
   const wasActiveRef = useRef(false)
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
   const [hasOverflow, setHasOverflow] = useState(false)
 
   useEffect(() => {
-    if (active && !wasActiveRef.current) {
-      editStartTextRef.current = initialText
+    if (!active || !wasActiveRef.current) {
+      editStartRef.current = { text: initialText, runs: initialRuns }
     }
-    if (!active) {
-      editStartTextRef.current = initialText
-      setFocused(false)
-    }
+    if (!active) setFocused(false)
     wasActiveRef.current = active
-  }, [active, initialText])
+  }, [active, initialText, initialRuns])
 
   useEffect(() => {
     if (!active) return
@@ -2689,7 +2967,7 @@ function ParagraphEditor({
     return () => cancelAnimationFrame(raf)
   }, [active])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = divRef.current
     if (!el) return
     // While the user is actively typing, the DOM has already reflected
@@ -2715,16 +2993,25 @@ function ParagraphEditor({
     const seedSig = richHtml !== null ? `h:${richHtml}` : `t:${initialText}`
     const currentText = el.textContent ?? ''
     const focused = document.activeElement === el || el.contains(document.activeElement)
-    if (active && focused && currentText.length > 0 && currentText === initialText) {
+    const look = { bold: currentBold, italic: currentItalic, fontSize: currentFontSize, color: currentColor }
+    const sameLook = () => runsLookTheSame(
+      readStyledRuns(el, scale), initialRuns ?? [{ text: initialText }], look as ParagraphEdit,
+    )
+    if (
+      active && focused && currentText.length > 0 &&
+      (currentText === initialText || readMultilineText(el) === initialText) && sameLook()
+    ) {
       seededRef.current = seedSig
       return
     }
-    if (currentText !== initialText || seededRef.current !== seedSig) {
+    if (currentText !== initialText || seededRef.current !== seedSig || (focused && !sameLook())) {
+      const caret = focused ? caretOffset(el) : null
       if (richHtml !== null) el.innerHTML = richHtml
       else el.textContent = initialText
       seededRef.current = seedSig
+      if (caret !== null) placeCaret(el, caret)
     }
-  }, [initialText, initialRuns, scale, active])
+  }, [initialText, initialRuns, scale, active, currentBold, currentItalic, currentFontSize, currentColor])
 
   const measureOverflow = useCallback(() => {
     requestAnimationFrame(() => {
@@ -2819,7 +3106,15 @@ function ParagraphEditor({
   const boxH = displayBbox.height * scale
   const displayFontSize = Math.max(6, currentFontSize * scale)
   // Resolved font stack from pdfjs styles, with fallback.
-  const fontStack = currentFontFamily || paragraph.fontFamily || FALLBACK_FONT_STACK
+  const fontStack = screenFontFamily(currentFontFamily || paragraph.fontFamily || FALLBACK_FONT_STACK)
+  // The letters on screen can be a little wider than the ones in the file, and
+  // the last word of a line would then move to the next one.
+  const [lineSlack, setLineSlack] = useState(0)
+  const showsText = active || isEdited
+  useLayoutEffect(() => {
+    const el = divRef.current
+    setLineSlack(el && showsText && keepsLines ? Math.max(0, widestLine(el) - boxW) : 0)
+  }, [initialText, initialRuns, scale, showsText, keepsLines, boxW, fontStack, displayFontSize, currentBold, currentItalic])
   const isDragging = pointerRef.current?.dragging === true
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2834,7 +3129,8 @@ function ParagraphEditor({
     // unopened paragraphs.
     if (active) return
     if (e.button !== 0) return
-    onBringToFront()
+    // Coming to the front moves this box in the document. A box that moves between
+    // press and release gets no click and lets go of a drag, so that comes after.
     onDeactivate()
     pointerRef.current = {
       startClientX: e.clientX,
@@ -2857,11 +3153,10 @@ function ParagraphEditor({
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const st = pointerRef.current
     if (!st || st.pointerId !== e.pointerId) return
-    const rawDx = e.clientX - st.startClientX
-    const rawDy = e.clientY - st.startClientY
+    const { dx: rawDx, dy: rawDy } =
+      distanceInLayer(e.clientX - st.startClientX, e.clientY - st.startClientY, turn)
     if (!st.dragging && Math.hypot(rawDx, rawDy) > DRAG_THRESHOLD_PX) {
       st.dragging = true
-      onBringToFront()
       onMovePreview(displayBbox)
     }
     if (st.dragging) {
@@ -2900,48 +3195,21 @@ function ParagraphEditor({
         : null
       if (toPageIdx !== null && !Number.isNaN(toPageIdx) && toPageIdx !== pageIndexForDrag && onCrossPageDrop) {
         const rect = pageContainer!.getBoundingClientRect()
-        // Convert pointer position to viewport (scale=1) coords on
-        // the destination page. The page container's bounding rect
-        // tells us its scale (since a page at zoom 1.5 has a 612 *
-        // 1.5 = 918px wide rect).
-        const destPageEl = pageContainer!
-        const destCanvas = destPageEl.querySelector('canvas') as HTMLCanvasElement | null
-        // Use the displayed canvas width as the source-of-truth
-        // for the page's scale. canvas.style.width is set during
-        // PageRenderer's render to displayViewport.width (CSS px
-        // matching pdfPoints * zoom).
-        const destDisplayedWidth = destCanvas
-          ? parseFloat(destCanvas.style.width) || rect.width
-          : rect.width
-        // We don't have the page's PDF point width here; assume the
-        // user's intent is "drop at this position relative to dest
-        // page top-left". Convert to viewport (scale=1) coords by
-        // dividing by the same scale-factor pdfjs used for THIS page.
-        // Approximate: find the matching layer's scale from its
-        // computed style by walking the destination layer's ratio.
-        // Simplest: compute scale = displayedWidth / pageWidth-known
-        // by looking up basePageSize on this layer. For destination
-        // we reuse the source-page scale as a best approximation —
-        // page widths differ by less than 5% across most multi-page
-        // PDFs and the user can drag-fine-tune after.
-        const dropX = (e.clientX - rect.left) / scale
-        const dropY = (e.clientY - rect.top) / scale
-        // Center the paragraph at the drop point — matches user
-        // intuition ("I'm pointing at where I want it to land").
-        const toBbox = {
-          x: dropX - displayBbox.width / 2,
-          y: dropY - displayBbox.height / 2,
+        // Pages rarely differ in size, so this page's scale does for both.
+        // The paragraph lands centered on the pointer.
+        onCrossPageDrop(toPageIdx, {
+          x: (e.clientX - rect.left) / scale,
+          y: (e.clientY - rect.top) / scale,
           width: displayBbox.width,
           height: displayBbox.height,
-        }
-        onCrossPageDrop(toPageIdx, toBbox)
+        })
         suppressImmediateDragClick()
         return
       }
 
       // Same-page drag — existing positionDelta path.
-      const rawDx = e.clientX - st.startClientX
-      const rawDy = e.clientY - st.startClientY
+      const { dx: rawDx, dy: rawDy } =
+        distanceInLayer(e.clientX - st.startClientX, e.clientY - st.startClientY, turn)
       const finalDelta = clampDelta(
         st.baseDelta.dx + rawDx / scale,
         st.baseDelta.dy + rawDy / scale,
@@ -3022,6 +3290,7 @@ function ParagraphEditor({
         width={boxW}
         height={boxH}
         scale={scale}
+        turn={turn}
         baseBbox={displayBbox}
         onResize={onResize}
       />
@@ -3031,15 +3300,19 @@ function ParagraphEditor({
         left={left}
         top={top}
         width={boxW}
+        height={boxH}
+        turn={turn}
+        layerWidth={pageWidth * scale}
+        layerHeight={pageHeight * scale}
         currentAlign={currentAlign}
         currentFontSize={currentFontSize}
         currentColor={currentColor}
         currentFontFamily={currentFontFamily}
         currentLineHeight={currentLineHeight}
-        currentBold={currentBold}
-        currentItalic={currentItalic}
-        currentUnderline={currentUnderline}
-        currentStrikethrough={currentStrikethrough}
+        currentBold={wholeStyle.bold}
+        currentItalic={wholeStyle.italic}
+        currentUnderline={wholeStyle.underline}
+        currentStrikethrough={wholeStyle.strikethrough}
         onAlign={onAlign}
         onFontSize={onFontSize}
         onColor={onColor}
@@ -3054,17 +3327,17 @@ function ParagraphEditor({
     <div
       style={{
         position: 'absolute',
-        left,
+        left: left - (currentAlign === 'right' ? lineSlack : currentAlign === 'center' ? lineSlack / 2 : 0),
         top,
-        width: boxW + movedPreviewWidthSlack,
+        width: boxW + Math.max(movedPreviewWidthSlack, lineSlack),
         height: boxH,
         boxSizing: 'border-box',
-        pointerEvents: 'auto',
+        pointerEvents: viewOnly ? 'none' : 'auto',
         zIndex: layerZ,
         cursor: markRedactionMode ? 'pointer' : active ? 'text' : isDragging ? 'grabbing' : 'grab',
-        outline: isDragging ? '2px solid #0ea5e9' : outline,
+        outline: viewOnly ? 'none' : isDragging ? '2px solid #0ea5e9' : outline,
         outlineOffset,
-        boxShadow: isDragging ? '0 0 0 4px rgba(14, 165, 233, 0.14)' : selectionShadow,
+        boxShadow: viewOnly ? 'none' : isDragging ? '0 0 0 4px rgba(14, 165, 233, 0.14)' : selectionShadow,
         // Mask the canvas beneath the live paragraph. Moved paragraphs
         // need the same destination mask after drag-end; otherwise an
         // overlapped paragraph underneath can visually bleed through
@@ -3083,7 +3356,7 @@ function ParagraphEditor({
         // Reflect alignment live in the contenteditable so the in-edit
         // view matches what save will produce.
         textAlign: currentAlign === 'justify' ? 'justify' : currentAlign,
-        lineHeight: currentLineHeight,
+        lineHeight: displayLineHeight,
         padding: 0,
         overflow: 'hidden',
         whiteSpace: hasMoved && !active ? 'pre' : 'pre-wrap',
@@ -3102,7 +3375,7 @@ function ParagraphEditor({
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
-      onClick={() => {
+      onClick={(e) => {
         if (markRedactionMode) return
         if (justDraggedRef.current) {
           // Click that follows a drag release — swallow it, don't
@@ -3113,11 +3386,22 @@ function ParagraphEditor({
         if (!active) {
           onBringToFront()
           onActivate()
+          const { clientX, clientY, currentTarget } = e
+          const asOnPage = !turn && initialText === paragraph.originalText &&
+            paragraph.lines.length === initialText.split('\n').length
+          const fromTop = clientY - currentTarget.getBoundingClientRect().top
+          const line = asOnPage ? lineOnPage(paragraph, fromTop / scale) : -1
           // Defer focus so the browser applies contentEditable before
           // .focus(); otherwise caret placement is flaky.
           requestAnimationFrame(() => {
-            divRef.current?.focus()
-            setFocused(document.activeElement === divRef.current)
+            const el = divRef.current
+            el?.focus()
+            if (el) {
+              const step = displayFontSize * displayLineHeight
+              const y = line < 0 ? clientY : el.getBoundingClientRect().top + (line + 0.5) * step
+              placeCaretAtPoint(el, clientX, y)
+            }
+            setFocused(document.activeElement === el)
             measureOverflow()
           })
         }
@@ -3134,11 +3418,7 @@ function ParagraphEditor({
         // line — that was G7 in the ledger.
         const el = e.currentTarget as HTMLDivElement
         const newText = readMultilineText(el)
-        // Capture per-run styling from the live DOM (spans). undefined when
-        // the box is plain, so plain edits stay on the flat/rewrite path.
-        const rawRuns = readStyledRuns(el, scale)
-        const runs = editCarriesRunStyling({ runs: rawRuns } as ParagraphEdit) ? rawRuns : undefined
-        onCommit(newText, { runs, clipToBbox: elementHasOverflow(el) })
+        onCommit(newText, { runs: styledRunsIn(el, scale), overflows: elementHasOverflow(el) })
         const nextFocus = e.relatedTarget
         const toolbarInteractionAt =
           (window as Window & { __openSatchelTextToolbarPointerAt?: number })
@@ -3146,7 +3426,7 @@ function ParagraphEditor({
         const fromTextToolbar = Date.now() - toolbarInteractionAt < 800
         const focusMovedToToolbar =
           nextFocus instanceof Element &&
-          nextFocus.closest('[data-testid="paragraph-context-toolbar"], [data-group-label="Text"]')
+          nextFocus.closest(TEXT_TOOLS)
         if (fromTextToolbar || focusMovedToToolbar) {
           measureOverflow()
           return
@@ -3160,7 +3440,7 @@ function ParagraphEditor({
             Date.now() - latestToolbarInteractionAt < 800 ||
             (
               latestFocus instanceof Element &&
-              latestFocus.closest('[data-testid="paragraph-context-toolbar"], [data-group-label="Text"]')
+              latestFocus.closest(TEXT_TOOLS)
             )
           if (toolbarStillOwnsInteraction) {
             measureOverflow()
@@ -3176,24 +3456,22 @@ function ParagraphEditor({
         // the caret doesn't jump.
         const el = e.currentTarget as HTMLDivElement
         const newText = readMultilineText(el)
-        // Capture per-run styling from the live DOM (spans). undefined when
-        // the box is plain, so plain edits stay on the flat/rewrite path.
-        const rawRuns = readStyledRuns(el, scale)
-        const runs = editCarriesRunStyling({ runs: rawRuns } as ParagraphEdit) ? rawRuns : undefined
-        onCommit(newText, { runs, clipToBbox: elementHasOverflow(el) })
+        onCommit(newText, { runs: styledRunsIn(el, scale), overflows: elementHasOverflow(el) })
         measureOverflow()
       }}
       onKeyDown={(e) => {
         // Escape: cancel the current edit session, blur.
         if (e.key === 'Escape') {
           e.preventDefault()
-          const cancelText = editStartTextRef.current
+          const { text: cancelText, runs } = editStartRef.current
           if (divRef.current) {
-            divRef.current.textContent = cancelText
-            seededRef.current = cancelText
+            if (runs) divRef.current.innerHTML = runsToHtml(runs, scale)
+            else divRef.current.textContent = cancelText
+            seededRef.current = runs ? `h:${divRef.current.innerHTML}` : `t:${cancelText}`
           }
           onCommit(cancelText, {
-            clipToBbox: divRef.current ? elementHasOverflow(divRef.current) : false,
+            runs,
+            overflows: divRef.current ? elementHasOverflow(divRef.current) : false,
           })
           measureOverflow()
           divRef.current?.blur()
@@ -3228,7 +3506,7 @@ function ParagraphEditor({
       data-layout-align={paragraph.layout?.align ?? ''}
       data-font-generic-fallback={paragraph.fontFamilyIsGenericFallback === true ? '1' : '0'}
     />
-    {hasOverflow && (active || isEdited) && (
+    {hasOverflow && !viewOnly && (active || isEdited) && (
       <div
         data-testid="paragraph-overflow-indicator"
         title="Text overflow"
@@ -3282,6 +3560,10 @@ interface ParagraphContextToolbarProps {
   left: number
   top: number
   width: number
+  height: number
+  turn: Turn
+  layerWidth: number
+  layerHeight: number
   currentAlign: TextAlign
   currentFontSize: number
   currentColor: string
@@ -3306,6 +3588,10 @@ function ParagraphContextToolbar({
   left,
   top,
   width,
+  height,
+  turn,
+  layerWidth,
+  layerHeight,
   currentAlign,
   currentFontSize,
   currentColor,
@@ -3328,8 +3614,16 @@ function ParagraphContextToolbar({
   // Position toolbar just above the paragraph box. Clamp to min-top so
   // paragraphs near the very top of the page still show the toolbar.
   const TOOLBAR_H = 30
+  const TOOLBAR_W = 380
   const GAP = 4
-  const toolbarTop = Math.max(2, top - TOOLBAR_H - GAP)
+  // It stays upright where the text does not.
+  const box = boxOnScreen({ x: left, y: top, width, height }, turn, layerWidth, layerHeight)
+  // Turned text often starts at the right edge, where the toolbar has no room.
+  const shownWidth = turn % 180 === 0 ? layerWidth : layerHeight
+  const toolbarLeft = turn ? Math.min(box.x, shownWidth - TOOLBAR_W) : box.x
+  const corner = pointInLayer(
+    Math.max(2, toolbarLeft), Math.max(2, box.y - TOOLBAR_H - GAP), turn, layerWidth, layerHeight,
+  )
   const aligns: { key: TextAlign; label: string; title: string }[] = [
     { key: 'left', label: '⇤', title: 'Align left (Ctrl+L)' },
     { key: 'center', label: '≡', title: 'Align center (Ctrl+E)' },
@@ -3346,10 +3640,11 @@ function ParagraphContextToolbar({
     <div
       style={{
         position: 'absolute',
-        left: Math.max(2, left),
-        top: toolbarTop,
+        left: corner.x,
+        top: corner.y,
+        ...(turn ? { transform: `rotate(${-turn}deg)`, transformOrigin: '0 0' } : {}),
         minWidth: 286,
-        maxWidth: Math.max(320, width),
+        maxWidth: Math.max(320, box.width),
         height: TOOLBAR_H,
         background: 'var(--bg-surface, #1e222b)',
         border: '1px solid var(--border, #2a2f3a)',
@@ -3607,6 +3902,7 @@ interface ResizeGripsProps {
   width: number
   height: number
   scale: number
+  turn: Turn
   baseBbox: ParagraphBox['bbox']
   onResize: (newBbox: ParagraphBox['bbox']) => void
 }
@@ -3633,6 +3929,7 @@ function ResizeGrips({
   width,
   height,
   scale,
+  turn,
   baseBbox,
   onResize,
 }: ResizeGripsProps) {
@@ -3660,8 +3957,7 @@ function ResizeGrips({
     const baseHeight = height
 
     const onMove = (m: PointerEvent) => {
-      const dx = m.clientX - startClientX
-      const dy = m.clientY - startClientY
+      const { dx, dy } = distanceInLayer(m.clientX - startClientX, m.clientY - startClientY, turn)
       let newLeft = baseLeft
       let newTop = baseTop
       let newWidth = baseWidth
@@ -3708,8 +4004,7 @@ function ResizeGrips({
     const onUp = (u: PointerEvent) => {
       window.removeEventListener('pointermove', onMove, true)
       window.removeEventListener('pointerup', onUp, true)
-      const dx = u.clientX - startClientX
-      const dy = u.clientY - startClientY
+      const { dx, dy } = distanceInLayer(u.clientX - startClientX, u.clientY - startClientY, turn)
       // Commit only if the drag exceeded a small threshold.
       if (Math.hypot(dx, dy) < 3) {
         setPreviewRect(null)

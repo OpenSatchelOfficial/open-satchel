@@ -4,6 +4,7 @@ import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import type { PdfFormatState } from './index'
+import { placeOfShownPage } from './shownPage'
 
 type Unit = 'pt' | 'mm' | 'in'
 
@@ -38,7 +39,7 @@ export default function PageSizeDialog({ tabId, onClose }: Props) {
   const currentPage = useUIStore((s) => s.currentPage)
 
   // Get current page dimensions for defaults
-  const currentPageState = state?.pages[currentPage]
+  const currentPageState = state?.pages[placeOfShownPage(state.pages, currentPage)]
   const defaultW = currentPageState?.pageSize?.width ?? 595
   const defaultH = currentPageState?.pageSize?.height ?? 842
 
@@ -111,16 +112,19 @@ export default function PageSizeDialog({ tabId, onClose }: Props) {
   const handleApply = () => {
     if (!state) return
 
-    useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => ({
-      ...prev,
-      pages: prev.pages.map((p, i) => {
-        if (applyTo === 'current' && i !== currentPage) return p
-        return {
-          ...p,
-          pageSize: { width: widthPt, height: heightPt }
-        }
-      })
-    }))
+    useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => {
+      const place = placeOfShownPage(prev.pages, currentPage)
+      return {
+        ...prev,
+        pages: prev.pages.map((p, i) => {
+          if (applyTo === 'current' && i !== place) return p
+          return {
+            ...p,
+            pageSize: { width: widthPt, height: heightPt }
+          }
+        })
+      }
+    })
 
     useTabStore.getState().setTabDirty(tabId, true)
     onClose()

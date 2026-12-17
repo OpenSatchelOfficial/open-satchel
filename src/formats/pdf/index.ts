@@ -2,6 +2,7 @@ import type { FormatHandler } from '../types'
 import PdfViewer from './PdfViewer'
 import PdfSidebar from './PdfSidebar'
 import PdfToolbar from './PdfToolbar'
+import { isSmallerByDeletedPages } from '../../services/copyPages'
 import { useFormatStore } from '../../stores/formatStore'
 import { useHistoryStore, withReplay } from '../../stores/historyStore'
 import { serializeEditsToPdf } from '../../services/editSerializer'
@@ -9,7 +10,8 @@ import { applyTextEditsToBytes, type TextLayerEdit } from '../../services/pdfTex
 import {
   applyParagraphEditsToBytes,
   concatRuns,
-  editCarriesRunStyling,
+  runsNeedOverlay,
+  sourceLookOf,
   paragraphHasMixedRuns,
   type ParagraphEdit,
 } from '../../services/pdfParagraphEdits'
@@ -24,18 +26,20 @@ import {
   collectRedactionObstacleRects,
   findUnclassifiedOpaqueRects,
   stateHasManualRedactions,
-  stripManualRedactionObjects,
 } from '../../services/pdfManualRedactions'
-import { bakeParagraphEditsViaEngine } from '../../services/pdfEngineBake'
+import { normalizeCommittedPage } from './pageNormalize'
+import { noteSavedAsIs, settleSave } from './saveCommit'
+import { bakeParagraphEditsViaEngine, stripBoxFor } from '../../services/pdfEngineBake'
 import { enrichAndRouteParagraphEdits } from '../../services/pdfLayoutEnrichment'
 import { isOcrParagraphId } from '../../services/pdfOcrToParagraphs'
-import { clipParagraphEditsForFixedBoxes } from '../../services/pdfFixedBoxClip'
+import { wrapAtPageEdge, wrapEditsThatLeaveThePage } from '../../services/pdfParagraphAutoGrow'
 import {
   computeReflowDeltasWithReport,
   type ReflowParagraph,
   type ReflowWarning,
 } from '../../services/pdfReflow'
 import { clusterParagraphs } from '../../services/pdfParagraphs'
+import { boxInView, textViewOf, type PageView } from '../../services/pdfPageView'
 import {
   expandMovesToEdits,
   mergeMoveEditsWithExisting,
@@ -58,9 +62,12 @@ import {
 } from '../../services/pdfStructPreserve'
 import {
   extractNativeStickyNoteImports,
+  notesInFile,
+  withoutUnchangedNotes,
   type NativeStickyNoteSnapshot,
 } from '../../services/pdfComments'
 import { encryptPdf, type PermissionFlags } from '../../services/pdfCrypto'
+import { PasswordNotEncodableError } from '../../services/pdfPasswordBytes'
 import { verifySignatures } from '../../services/pdfSign'
 import {
   SaveDegradationCollector,
@@ -118,6 +125,8 @@ export interface PdfFormatState {
    *  while also clearing undo history so pre-redaction bytes cannot be
    *  resurrected via Ctrl+Z after commit. */
   _historyBarrierOnSave?: boolean
+  /** Pages were added to `pdfBytes` since the last save. */
+  _pagesAdded?: boolean
   encryption?: {
     userPassword: string
     ownerPassword: string
@@ -131,6 +140,12 @@ export interface PdfFormatState {
    *  instead of silently writing a decrypted file over the original. */
   _openedEncryptedSource?: boolean
   headerFooter?: HeaderFooterConfig
+  /** The header/footer config last BAKED into the bytes by a committing
+   *  save. `headerFooter` is stripped on commit (its text is now in the
+   *  content stream; keeping it would re-draw it additively on every
+   *  subsequent save). This non-baking mirror lets the Header & Footer
+   *  dialog prefill the previously-applied config without re-baking. */
+  _appliedHeaderFooter?: HeaderFooterConfig
   /** B4: DocMDP enforce-on-load. When the loaded PDF carries a certified
    *  signature with a /DocMDP transform, this is the /P level the signer
    *  declared:
@@ -207,6 +222,11 @@ export interface PdfFormatState {
    *  withReplay so it never enters the undo history; STRIPPED on the committing
    *  state write-back so the next ordinary save does not silently re-wipe. */
   _wipeMetadataAfterRedaction?: boolean
+  /** The file on disk already holds the pending edits, but the document in
+   *  memory has not been swapped for it yet because the cursor is still in the
+   *  text (see saveCommit.ts). Nothing may be rendered from the file path while
+   *  this is set. */
+  _diskIsNewer?: boolean
 }
 
 function saveRequiresHistoryBarrier(state: PdfFormatState): boolean {
@@ -288,23 +308,6 @@ function paragraphOverlayNeedsNotice(editsByPage: Map<number, ParagraphEdit[]>):
   return false
 }
 
-function collectStickyNoteSnapshots(page: PdfPageState): NativeStickyNoteSnapshot[] {
-  const objects = (page.fabricJSON as { objects?: Array<Record<string, unknown>> } | null)?.objects ?? []
-  const out: NativeStickyNoteSnapshot[] = []
-  for (const obj of objects) {
-    if (!(obj.__isStickyNote || obj.__kind === 'sticky_note')) continue
-    const id = typeof obj.__id === 'string' ? obj.__id : ''
-    if (!id) continue
-    out.push({
-      id,
-      hadName: true,
-      contents: typeof obj.__contents === 'string' ? obj.__contents : undefined,
-      author: typeof obj.__author === 'string' ? obj.__author : undefined,
-    })
-  }
-  return out
-}
-
 function splitParagraphEditsByBakePath(
   editsByPage: Map<number, ParagraphEdit[]>,
 ): {
@@ -318,10 +321,7 @@ function splitParagraphEditsByBakePath(
     const overlay: ParagraphEdit[] = []
     for (const rawEdit of edits) {
       const edit = collapseUniformRunStyledEdit(rawEdit)
-      // Per-selection styled paragraphs (runs) can't be expressed by the
-      // in-place rewrite — route them to overlay even if the flag wasn't
-      // set upstream.
-      if ((edit as ParagraphEdit & { requiresOverlay?: boolean }).requiresOverlay === true || editCarriesRunStyling(edit)) overlay.push(edit)
+      if (edit.requiresOverlay === true || runsNeedOverlay(edit)) overlay.push(edit)
       else rewrite.push(edit)
     }
     if (rewrite.length > 0) rewriteEdits.set(pageIndex, rewrite)
@@ -343,9 +343,9 @@ function collapseUniformRunStyledEdit(edit: ParagraphEdit): ParagraphEdit {
     strikethrough: first.strikethrough ?? edit.strikethrough,
     color: first.color ?? edit.color,
     fontSize: first.fontSize ?? edit.fontSize,
-    requiresOverlay: true,
     styleChanged: true,
   }
+  if (runsNeedOverlay(edit)) next.requiresOverlay = true
   delete next.runs
   return next
 }
@@ -415,14 +415,20 @@ export const pdfHandler: FormatHandler = {
     if (isTauri && _filePath) {
       try {
         const { invoke } = await import('@tauri-apps/api/core')
-        const lin = await invoke<
-          { page_count: number; file_length: number; end_first_page: number; first_page_object: number } | null
-        >('engine_probe_linearization', { path: _filePath })
-        if (lin && lin.page_count > 0) {
-          pageCount = lin.page_count
-        } else {
-          pageCount = await invoke<number>('engine_page_count', { path: _filePath })
-        }
+        // Always use the AUTHORITATIVE pdfium full-parse page count. The
+        // linearization hint /N (engine_probe_linearization) is NOT
+        // trustworthy for the edit model: an incremental update - the
+        // standard way tools sign or append pages - only appends objects
+        // + a new xref at the end and never rewrites the front-of-file
+        // linearization dict, so /N stays stale-LOW relative to the real
+        // page tree. Building state.pages / state.pageCount at the stale
+        // count made Page Manager show fewer pages than the pdfium
+        // viewer; a reorder/delete then took the full-rebuild path
+        // (removePage over the REAL count, re-add only the stale-N pages)
+        // and PERMANENTLY DELETED the trailing incrementally-added pages
+        // on save - silent content loss. pdfium reads the full page tree,
+        // so it reflects incremental updates.
+        pageCount = await invoke<number>('engine_page_count', { path: _filePath })
       } catch (err) {
         console.warn('[pdfHandler.load] page-count via Rust failed; falling back to pdfjs:', err)
       }
@@ -602,7 +608,9 @@ export const pdfHandler: FormatHandler = {
     // When none of those are present, the pipeline would just re-serialize
     // the same document — losing the ObjStm compression, breaking xref
     // integrity, and invalidating any signature in the bytes. Skip it.
-    const hasAnyEdit = state.pages.some((p) => {
+    // A note that is in the file already is not a change.
+    const pagesToSave = state.pages.map(withoutUnchangedNotes)
+    const hasAnyEdit = pagesToSave.some((p) => {
       const paraEdits = (p as { _paragraphEdits?: unknown[] })._paragraphEdits
       const textEdits = (p as { _textLayerEdits?: unknown[] })._textLayerEdits
       const imgEdits = (p as { _imageEdits?: unknown[] })._imageEdits
@@ -641,16 +649,24 @@ export const pdfHandler: FormatHandler = {
     const hasDocLevelEdit = !!state.headerFooter
       || !!(state.encryption && (state.encryption.userPassword || state.encryption.ownerPassword))
       || !!(linkedChainsForEditCheck && linkedChainsForEditCheck.length > 0)
-    // Page-count delta from PageManager (insert blank, duplicate). The
-    // per-page hasAnyEdit misses both: handleInsertBlank pushes a page
-    // with pageIndex < 0 (rotation 0, deleted false, no edit objects),
-    // and handleDuplicate appends a clone with no edit flags either.
-    // Without this gate, the fast-path returns state.pdfBytes verbatim
-    // and the inserted/duplicated pages silently disappear at save time.
-    const hasPageStructureChange = state.pages.length !== state.pageCount
+    // Pages from PageManager (insert blank, duplicate) are in the bytes
+    // already, but the checks on signatures and tags below must see them.
+    // Dragging pages only moves entries in the array. Each keeps its original
+    // pageIndex and no edit flag is set, so a shuffle is an index that no
+    // longer matches its position.
+    const hasPageReorder = state.pages.some((p, i) => p.pageIndex >= 0 && p.pageIndex !== i)
+    const hasPageStructureChange = !!state._pagesAdded
+      || state.pages.length !== state.pageCount
       || state.pages.some((p) => p.pageIndex < 0)
+      || hasPageReorder
+    // Wiping the metadata changes the file too. A redaction made in Find &
+    // Redact is already in the bytes and leaves no edit behind, so without this
+    // the quick path below wrote the author and title out again.
+    const wantsMetadataWipe =
+      commit &&
+      (useUIStore.getState().wipeMetadataOnSave || !!state._wipeMetadataAfterRedaction)
     const clearHistoryAfterSave = saveRequiresHistoryBarrier(state)
-    if (!hasAnyEdit && !hasDocLevelEdit && !hasPageStructureChange) {
+    if (!hasAnyEdit && !hasDocLevelEdit && !hasPageStructureChange && !wantsMetadataWipe) {
       const tFastPath = performance.now()
       if (tFastPath - tSaveStart > 50) {
         // Fast-path itself shouldn't be slow (just a few `pages.some()`
@@ -704,6 +720,7 @@ export const pdfHandler: FormatHandler = {
             },
           }
         }))
+        noteSavedAsIs(tabId)
       }
       // No edits of any kind reach here — and pending manual redaction marks
       // are Fabric objects, so `hasFabric` would have routed them to the full
@@ -740,8 +757,8 @@ export const pdfHandler: FormatHandler = {
             || (img && img.length > 0)
             || (moves && moves.length > 0)
       })
-      const hasPageMod = state.pages.some((p) => p.rotation !== 0 || p.deleted)
-      const hasFabric = state.pages.some((p) => {
+      const hasPageMod = hasPageStructureChange || state.pages.some((p) => p.rotation !== 0 || p.deleted)
+      const hasFabric = pagesToSave.some((p) => {
         const objs = (p.fabricJSON as { objects?: unknown[] } | null)?.objects
         return Array.isArray(objs) && objs.length > 0
       })
@@ -758,7 +775,7 @@ export const pdfHandler: FormatHandler = {
         }
       } else if (state.docMdpLevel === 2) {
         if (hasParaOrTextEdit) breach.push('paragraph / text edits')
-        if (hasPageMod) breach.push('page rotation or deletion')
+        if (hasPageMod) breach.push('page changes')
         if (hasHeaderFooter) breach.push('header/footer changes')
         // GATE 5 / G1: a redaction is a content edit (and under Legal Guarantee
         // a per-page FLATTEN) — refuse it explicitly rather than rely on the
@@ -769,7 +786,7 @@ export const pdfHandler: FormatHandler = {
         if (hasFabric) breach.push('annotations / drawings')
       } else if (state.docMdpLevel === 3) {
         if (hasParaOrTextEdit) breach.push('paragraph / text edits')
-        if (hasPageMod) breach.push('page rotation or deletion')
+        if (hasPageMod) breach.push('page changes')
         if (hasHeaderFooter) breach.push('header/footer changes')
         if (hasManualRedaction) breach.push('redactions')
         // Fabric annotations are treated as comments under /P=3 — allowed.
@@ -794,7 +811,7 @@ export const pdfHandler: FormatHandler = {
     // (approval sigs permit editing). Manual redactions are excluded — the
     // redaction pipeline records its own redact.signature_invalidated.
     if (commit && state.hasSignature && !state.docMdpLevel && !stateHasManualRedactions(state)) {
-      const hasContentEdit = state.pages.some((p) => {
+      const hasContentEdit = pagesToSave.some((p) => {
         const para = (p as { _paragraphEdits?: unknown[] })._paragraphEdits
         const text = (p as { _textLayerEdits?: unknown[] })._textLayerEdits
         const img = (p as { _imageEdits?: unknown[] })._imageEdits
@@ -805,7 +822,7 @@ export const pdfHandler: FormatHandler = {
           || (Array.isArray(fabric) && fabric.length > 0)
           || p.rotation !== 0 || p.deleted
           || (!!p.formValues && Object.keys(p.formValues).length > 0)
-      }) || !!state.headerFooter
+      }) || !!state.headerFooter || hasPageStructureChange
       if (hasContentEdit) {
         degradations.record({
           area: 'signature.invalidated_by_edit',
@@ -1019,6 +1036,8 @@ export const pdfHandler: FormatHandler = {
         if (msg) degradations.record({ area: 'layout.auto_reflow_blocked', detail: msg })
       }
       let editsForBake = paraEditsByPage
+      // What the boxes on each page are measured in (pdfPageView.ts).
+      const textViews = new Map<number, PageView>()
       if (hasFlowLayout) {
         try {
           const paragraphsByPage = new Map<number, ReflowParagraph[]>()
@@ -1037,11 +1056,12 @@ export const pdfHandler: FormatHandler = {
           }
           if (pdfjsDocForWhiteout) {
             for (const idx of [...pagesToCluster].sort((a, b) => a - b)) {
-              const { paragraphs, pageHeight } = await clusterParagraphs(
+              const { paragraphs, pageHeight, view } = await clusterParagraphs(
                 pdfjsDocForWhiteout,
                 idx,
               )
               pageHeights.set(idx, pageHeight)
+              textViews.set(idx, view)
               paragraphsByPage.set(
                 idx,
                 paragraphs.map((p) => ({
@@ -1054,6 +1074,7 @@ export const pdfHandler: FormatHandler = {
                   italic: p.italic,
                   color: p.color,
                   backgroundColor: p.backgroundColor,
+                  ...(p.runs ? { runs: p.runs, ...sourceLookOf(p) } : {}),
                   layoutRole: p.layout?.role,
                   layoutSafeForAutoReflow: p.layout?.safeForAutoReflow,
                   layoutFlowId: p.layout?.flowId,
@@ -1066,9 +1087,12 @@ export const pdfHandler: FormatHandler = {
             // the user marked for destruction. Injected as synthetic
             // unsafe paragraphs; reflowFlowId() makes anything with
             // layoutSafeForAutoReflow:false an obstacle for every flow.
-            for (const r of collectRedactionObstacleRects(state.pages, zoom)) {
-              const list = paragraphsByPage.get(r.pageIndex)
-              if (!list) continue
+            for (const marked of collectRedactionObstacleRects(state.pages, zoom)) {
+              const list = paragraphsByPage.get(marked.pageIndex)
+              const view = textViews.get(marked.pageIndex)
+              if (!list || !view) continue
+              const shown = (await pdfjsDocForWhiteout.getPage(marked.pageIndex + 1)).getViewport({ scale: 1 })
+              const r = { pageIndex: marked.pageIndex, ...boxInView(marked, shown, view) }
               list.push({
                 paragraphId: `__redaction_zone_${r.pageIndex}_${Math.round(r.x)}_${Math.round(r.y)}`,
                 bbox: { x: r.x, y: r.y, width: r.width, height: r.height },
@@ -1126,17 +1150,18 @@ export const pdfHandler: FormatHandler = {
         }
       }
 
-      const editsForSave = clipParagraphEditsForFixedBoxes(editsForBake, degradations)
+      const editsForSave = wrapEditsThatLeaveThePage(editsForBake)
       const { rewriteEdits, overlayEdits } = splitParagraphEditsByBakePath(editsForSave)
+      for (const idx of editsForSave.keys()) {
+        if (pdfjsDocForWhiteout && !textViews.has(idx)) {
+          textViews.set(idx, await textViewOf(pdfjsDocForWhiteout, idx))
+        }
+      }
 
       const applyParagraphFallback = async (
         batch: Map<number, ParagraphEdit[]>,
         reason: string,
         opts: {
-          /** engine.run_styled_overlay = the DESIGNED rich-text path
-           *  (info, no toast — matches today's UX); default is the
-           *  engine-unavailable legacy fallback (fidelity, toast). */
-          area?: 'engine.legacy_pdflib' | 'engine.run_styled_overlay'
           /** Pure new-text-box batches degrade to info: overlay is the
            *  only representation a NEW box has. Still recorded. */
           severityOverride?: 'info'
@@ -1146,9 +1171,8 @@ export const pdfHandler: FormatHandler = {
         // recorded (the old code suppressed the notice for run-styled
         // edits and new text boxes with zero signal anywhere).
         usedLegacyParagraphFallback = true
-        const area = opts.area ?? 'engine.legacy_pdflib'
         degradations.record({
-          area,
+          area: 'engine.legacy_pdflib',
           detail: reason,
           ...(opts.severityOverride ? { severity: opts.severityOverride } : {}),
         })
@@ -1165,6 +1189,7 @@ export const pdfHandler: FormatHandler = {
             page_index: number
             x: number; y: number; width: number; height: number
             coord_space: 'css'
+            rotation?: number
           }> = []
           const stripBboxMeta: Array<{
             pageIndex: number
@@ -1174,22 +1199,12 @@ export const pdfHandler: FormatHandler = {
           for (const [pageIndex, paraEdits] of batch) {
             for (const e of paraEdits) {
               if (e.skipSourceMask) continue
-              const maskBbox = e.maskBbox ?? e.bbox
-              if (!maskBbox) continue
               stripBboxMeta.push({
                 pageIndex,
                 paragraphId: e.paragraphId,
                 expectsRemoval: (e.originalText ?? '').trim() !== '',
               })
-              const pad = 2
-              stripBboxes.push({
-                page_index: pageIndex,
-                x: (maskBbox.x ?? 0) - pad,
-                y: (maskBbox.y ?? 0) - pad,
-                width: (maskBbox.width ?? 0) + pad * 2,
-                height: (maskBbox.height ?? 0) + pad * 2,
-                coord_space: 'css',
-              })
+              stripBboxes.push(stripBoxFor(pageIndex, e, textViews))
             }
           }
           if (stripBboxes.length > 0) {
@@ -1247,6 +1262,7 @@ export const pdfHandler: FormatHandler = {
             // ghost text in the content stream.
             pdfjsDoc: pdfjsDocForWhiteout,
             collector: degradations,
+            view: textViews.get(pageIndex),
           }
           try {
             workingBytes = await applyParagraphEditsToBytes(workingBytes, pageIndex, paraEdits, baseOpts)
@@ -1303,9 +1319,8 @@ export const pdfHandler: FormatHandler = {
         const engineBaked = await bakeParagraphEditsViaEngine(workingBytes, batch, {
           forceOverlay: fallbackReason.includes('styled paragraph edits'),
           collector: degradations,
-          // §3: embed installed office-suite fonts (Arial/Calibri/…) on
-          // an exact match when the user has opted in (default off).
-          embedInstalledFonts: useUIStore.getState().embedInstalledFonts,
+          fallbackFont: useUIStore.getState().fallbackFontFamily,
+          views: textViews,
         })
         if (engineBaked) {
           usedEngineParagraphBake = true
@@ -1325,8 +1340,14 @@ export const pdfHandler: FormatHandler = {
               const nonOcrExistingText = nonOcr.some(
                 (e) => (e as ParagraphEdit & { isNewTextBox?: boolean }).isNewTextBox !== true,
               )
+              // Styling part of a paragraph always means drawing it again.
+              const onlyStyledRuns = nonOcr.every((e) => e.isNewTextBox || runsNeedOverlay(e))
               degradations.record({
-                area: nonOcrExistingText ? 'engine.rewrite_to_overlay' : 'engine.new_textbox_overlay',
+                area: !nonOcrExistingText
+                  ? 'engine.new_textbox_overlay'
+                  : onlyStyledRuns
+                    ? 'engine.run_styled_overlay'
+                    : 'engine.rewrite_to_overlay',
                 detail:
                   engineBaked.rewriteFailureReason ??
                   (nonOcrExistingText
@@ -1390,35 +1411,14 @@ export const pdfHandler: FormatHandler = {
         }
       }
 
-      // Mixed-run (per-selection styled) paragraphs render via the run-aware
-      // pd-lib overlay (applyParagraphEditsToBytes), which honours `runs`.
-      // The Rust engine bake doesn't yet emit per-run Tf / fill color, so
-      // routing these through the engine would flatten the styling. Keep
-      // them on the TS path; engine per-run emission is a future optimization.
-      const runStyledEdits = new Map<number, ParagraphEdit[]>()
-      const plainOverlayEdits = new Map<number, ParagraphEdit[]>()
-      for (const [pageIndex, paraEdits] of overlayEdits) {
-        const styled = paraEdits.filter((e) => editCarriesRunStyling(e))
-        const plain = paraEdits.filter((e) => !editCarriesRunStyling(e))
-        if (styled.length > 0) runStyledEdits.set(pageIndex, styled)
-        if (plain.length > 0) plainOverlayEdits.set(pageIndex, plain)
-      }
-
       await bakeParagraphBatch(
         rewriteEdits,
         'Rust true text rewrite and engine overlay were unavailable; used the legacy paragraph overlay path.',
       )
       await bakeParagraphBatch(
-        plainOverlayEdits,
+        overlayEdits,
         'Rust engine overlay was unavailable for styled paragraph edits; used the legacy paragraph overlay path.',
       )
-      if (mapHasParagraphEdits(runStyledEdits)) {
-        await applyParagraphFallback(
-          runStyledEdits,
-          'per-selection styled text rendered via the rich-text overlay path',
-          { area: 'engine.run_styled_overlay' },
-        )
-      }
 
       // 1b. Span-level text edits (legacy fallback path). Skip pages
       // where paragraph edits already ran — those cover the same region.
@@ -1442,7 +1442,7 @@ export const pdfHandler: FormatHandler = {
     // serializeEditsToPdf's internal legacy path doesn't re-apply them.
     // (This mutates the `pages` array we pass down, not state; state
     // clearing happens below after the save completes.)
-    const pagesForSerializerBase = state.pages.map((p) => {
+    const pagesForSerializerBase = pagesToSave.map((p) => {
       if (!pagesWithParaEdits.has(p.pageIndex)) return p
       const { _textLayerEdits, ...rest } = p as any
       void _textLayerEdits
@@ -1575,7 +1575,7 @@ export const pdfHandler: FormatHandler = {
       // page's identity)? Encryption + form-fills + sticky-note annotations
       // are EXCLUDED — they don't touch the marked content the struct tree
       // depends on, so the original tree stays valid.
-      const taggedPageContentRewritten = state.pages.some((p) => {
+      const taggedPageContentRewritten = pagesToSave.some((p) => {
         const para = (p as { _paragraphEdits?: unknown[] })._paragraphEdits
         const text = (p as { _textLayerEdits?: unknown[] })._textLayerEdits
         const img = (p as { _imageEdits?: unknown[] })._imageEdits
@@ -1597,6 +1597,17 @@ export const pdfHandler: FormatHandler = {
       // Page deletes/inserts/reorders break the captured spec's /Pg → page
       // mapping, so preserve mode is unsafe; fall back to the flat rebuild.
       const pageSetChanged = hasPageStructureChange || state.pages.some((p) => p.deleted)
+      // The pages have other numbers then, and the pictures of a deleted page
+      // are gone with their descriptions.
+      const pagesLeft = state.pages.filter((p) => !p.deleted)
+      const tagsLeft = pageSetChanged
+        ? {
+            ...tagSnapshot,
+            figures: tagSnapshot.figures
+              .map((fig) => ({ ...fig, pageIndex: pagesLeft.findIndex((p) => p.pageIndex === (fig.pageIndex ?? 0)) }))
+              .filter((fig) => fig.pageIndex >= 0),
+          }
+        : tagSnapshot
 
       let handled = false
 
@@ -1654,7 +1665,7 @@ export const pdfHandler: FormatHandler = {
         }
 
         try {
-          outArray = await restoreTagsAfterSave(outArray, tagSnapshot, state.pageCount, { preserveStructure })
+          outArray = await restoreTagsAfterSave(outArray, tagsLeft, pagesLeft.length, { preserveStructure })
           if (await reverifyRedaction(outArray)) {
             restoreKept = true
             preserveApplied = preserveStructure
@@ -1671,7 +1682,7 @@ export const pdfHandler: FormatHandler = {
               detail: `type-preserving rebuild failed; fell back to flat rebuild: ${err instanceof Error ? err.message : String(err)}`,
             })
             try {
-              outArray = await restoreTagsAfterSave(preRestoreBytes, tagSnapshot, state.pageCount, { preserveStructure: false })
+              outArray = await restoreTagsAfterSave(preRestoreBytes, tagsLeft, pagesLeft.length, { preserveStructure: false })
               if (await reverifyRedaction(outArray)) restoreKept = true
               else outArray = preRestoreBytes
             } catch (err2) {
@@ -1798,6 +1809,9 @@ export const pdfHandler: FormatHandler = {
     // intentionally rewrites affected pages and may rasterize image-like
     // redactions, so output size is not a reliable corruption signal for
     // that security operation.
+    //
+    // Deleted pages make a file smaller too. Then it is compared with what
+    // the pages that are left take up.
     const isManualRedactionRewrite = manualRedactions.rects.length > 0
     const isEngineOnlyParagraphBake =
       usedEngineParagraphBake &&
@@ -1807,7 +1821,13 @@ export const pdfHandler: FormatHandler = {
       !isManualRedactionRewrite &&
       !isEngineOnlyParagraphBake &&
       outArray.byteLength < sourceSize / 2 &&
-      sourceSize > 8192
+      sourceSize > 8192 &&
+      !(state.pages.some((p) => p.deleted) &&
+        await isSmallerByDeletedPages(
+          state.pdfBytes,
+          outArray.byteLength,
+          state.pages.filter((p) => !p.deleted && p.pageIndex >= 0).map((p) => p.pageIndex),
+        ))
     ) {
       const msg =
         `pdf save produced suspiciously small output ` +
@@ -1860,6 +1880,7 @@ export const pdfHandler: FormatHandler = {
         })
       } catch (err) {
         console.error('[pdfHandler.save] encryption failed:', err)
+        if (err instanceof PasswordNotEncodableError) throw err
         throw new Error(
           'PDF encryption failed; refusing to save unprotected bytes over a protected output.',
         )
@@ -1893,7 +1914,7 @@ export const pdfHandler: FormatHandler = {
     // keeps rendering the pre-save pdfBytes, so visually nothing changes
     // even though the file on disk has the edit. Also clear the pending
     // edit markers — they've all been flushed.
-    withReplay(() => useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => {
+    const swapInSavedDocument = (prev: PdfFormatState): PdfFormatState => {
       // _postSaveWarning is the REMOVED legacy single-slot key — still
       // stripped here so states persisted by older sessions can't
       // resurface a stale string through the new toast path.
@@ -1908,6 +1929,16 @@ export const pdfHandler: FormatHandler = {
         // on commit so the NEXT ordinary (non-redaction) save does not silently
         // re-wipe metadata.
         _wipeMetadataAfterRedaction: _consumedScrubFlag,
+        _diskIsNewer,
+        // The serializer's renderHeadersFooters just BAKED this config into
+        // outArray (additively, via page.drawText with no erase). Strip it on commit
+        // or every subsequent save re-draws it, stacking a second (and third)
+        // copy of every header/footer string per save: visibly garbled for
+        // {date}/{time} tokens or a "Page x of N" whose N changed. The applied
+        // config is mirrored into `_appliedHeaderFooter` below so the dialog
+        // still prefills.
+        headerFooter: _bakedHeaderFooter,
+        _pagesAdded,
         ...rest
       } = prev as PdfFormatState & { _linkedChains?: LinkedChain[]; _postSaveWarning?: string }
       void _linkedChains
@@ -1917,10 +1948,35 @@ export const pdfHandler: FormatHandler = {
       void _pendingSaveDegradations
       void _staleLgApplied
       void _consumedScrubFlag
+      void _diskIsNewer
+      void _pagesAdded
+      // P0: everything the serializer baked into outArray is now IN the
+      // bytes and must be cleared from page state, or the NEXT save (or
+      // an autosave tick) re-applies it against the already-modified
+      // document: deleted pages destroy the WRONG page, /Rotate is added
+      // a second time (editSerializer applies rotation RELATIVELY), blank/
+      // duplicate inserts re-run, pageSize re-writes MediaBox, and every
+      // non-sticky fabric object re-bakes into content (doubled shapes,
+      // darkening highlights). Normalize the surviving pages to match the
+      // saved bytes: drop deleted, renumber pageIndex sequentially, zero
+      // rotation (baked into /Rotate), clear pageSize (baked into
+      // MediaBox), and drop baked fabric (native-annotation objects like
+      // sticky notes are re-emitted idempotently each save, so they
+      // stay). All of this is a no-op for an ordinary edit-and-save with
+      // no structural change.
+      const survivingPages = prev.pages.filter(
+        (p) => !(p as PdfPageState).deleted,
+      )
       return {
         ...rest,
         pdfBytes: outArray,
-        pages: prev.pages.map((p) => {
+        // Mirror the just-baked header/footer for the dialog's prefill,
+        // WITHOUT the baking `headerFooter` key (stripped above). Only
+        // overwrite when this save actually applied one, so an ordinary
+        // save preserves a prior _appliedHeaderFooter carried in ...rest.
+        ...(_bakedHeaderFooter ? { _appliedHeaderFooter: _bakedHeaderFooter } : {}),
+        pageCount: survivingPages.length,
+        pages: survivingPages.map((p, newPageIndex) => {
           const {
             _paragraphEdits,
             _textLayerEdits,
@@ -1938,23 +1994,20 @@ export const pdfHandler: FormatHandler = {
           void _savePreviewParagraphEdits
           void _savePreviewImageEdits
           void _livePreviewParagraphEdits
-          const committedPage =
-            manualRedactions.rects.length > 0
-              ? {
-                  ...(rest2 as PdfPageState),
-                  fabricJSON: stripManualRedactionObjects(
-                    (rest2 as PdfPageState).fabricJSON,
-                  ).fabricJSON,
-                }
-              : (rest2 as PdfPageState)
+          const basePage = rest2 as PdfPageState
+          // Look up preview enrichment with the ORIGINAL page index
+          // (the key used when this save built the map), before renumber.
+          const oldPageIndex = basePage.pageIndex
+          const committedPage = normalizeCommittedPage(basePage, newPageIndex)
           return {
             ...committedPage,
-            _nativeStickyNotes: collectStickyNoteSnapshots(committedPage),
+            _nativeStickyNotes: notesInFile(committedPage),
             ...(_paragraphEdits && _paragraphEdits.length > 0
               ? {
-                  _savePreviewParagraphEdits:
-                    enrichedEditsForPreview?.get((rest2 as PdfPageState).pageIndex) ??
-                    _paragraphEdits,
+                  _savePreviewParagraphEdits: (
+                    enrichedEditsForPreview?.get(oldPageIndex) ??
+                    (_paragraphEdits as ParagraphEdit[])
+                  ).map(wrapAtPageEdge),
                 }
               : {}),
             ...(_imageEdits && _imageEdits.length > 0
@@ -1969,7 +2022,16 @@ export const pdfHandler: FormatHandler = {
         // permanently — re-enable autosave" toast, then clears it.
         ...(commit && legalGuaranteeFlattened ? { _postSaveLegalGuaranteeApplied: true } : {}),
       }
-    }))
+    }
+    settleSave(tabId, state, swapInSavedDocument, {
+      // Redacted text must not stay in memory longer than it has to.
+      mayWait: manualRedactions.rects.length === 0,
+      unswapped: (prev) => ({
+        ...prev,
+        _lastSaveReport: saveReport,
+        _postSaveNotices: noticeItems.length > 0 ? noticeItems : undefined,
+      }),
+    })
     // Only destructive/security saves are undo barriers. Routine saves
     // keep session history so the user can still undo ordinary edits
     // after writing bytes to disk. Page deletion, burned redaction, and

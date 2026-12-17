@@ -25,6 +25,7 @@ import { useFormatStore } from '../stores/formatStore'
 import { useTabStore } from '../stores/tabStore'
 import type { Comment } from './pdfComments'
 import type { PdfFormatState } from '../formats/pdf'
+import { placeOfShownPage } from '../formats/pdf/shownPage'
 
 const OS_NS = 'https://opensatchel.dev/xfdf-ext/1'
 
@@ -172,8 +173,8 @@ export async function importXfdfComments(tabId: string, xmlText: string): Promis
   }
 
   useFormatStore.getState().updateFormatState<PdfFormatState>(tabId, (prev) => {
-    const pages = prev.pages.map((p) => {
-      const incoming = toAdd.filter((a) => a.pageIndex === p.pageIndex)
+    const pages = prev.pages.map((p, place) => {
+      const incoming = toAdd.filter((a) => placeOfShownPage(prev.pages, a.pageIndex) === place)
       if (incoming.length === 0) return p
       const fj = (p.fabricJSON as { version?: string; objects?: Array<Record<string, unknown>> } | null) ?? { version: '6.4.0', objects: [] }
       return { ...p, fabricJSON: { ...fj, objects: [...(fj.objects ?? []), ...incoming.map((i) => i.obj)] } }

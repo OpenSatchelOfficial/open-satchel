@@ -3,6 +3,7 @@ import { useFormatStore } from '../../stores/formatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import type { PdfFormatState } from './index'
+import { placeOfShownPage, shownPlaceOf } from './shownPage'
 import { readBookmarks, writeFlatBookmarks, type Bookmark } from '../../services/pdfBookmarks'
 
 interface Props {
@@ -33,7 +34,7 @@ export default function BookmarksPanel({ tabId }: Props) {
 
   if (!state) return null
 
-  const totalPages = state.pages.length
+  const totalPages = state.pages.filter((p) => !p.deleted).length
 
   const jumpTo = (page: number) => {
     // Use visible-index mapping since pages can be marked deleted.
@@ -58,6 +59,7 @@ export default function BookmarksPanel({ tabId }: Props) {
     const defaultPage = atCurrent ? useUIStore.getState().currentPage : 0
     const visible = state.pages.filter((p) => !p.deleted)
     const pageIdx = visible[defaultPage]?.pageIndex ?? 0
+    if (pageIdx < 0) { setStatus('This page is not in the file yet. Save first, then try again.'); return }
     setBookmarks((prev) => [...prev, { title: 'New bookmark', page: pageIdx }])
     setDirty(true)
   }
@@ -154,7 +156,7 @@ export default function BookmarksPanel({ tabId }: Props) {
                   minWidth: 30, padding: '2px 4px',
                   fontFamily: 'Courier, monospace',
                 }}>
-                {bm.page + 1}
+                {shownPlaceOf(state.pages, bm.page) + 1 || '-'}
               </button>
               <input
                 data-testid={`bm-title-${i}`}
@@ -171,8 +173,13 @@ export default function BookmarksPanel({ tabId }: Props) {
               <input
                 data-testid={`bm-page-${i}`}
                 type="number" min={1} max={totalPages}
-                value={bm.page + 1}
-                onChange={(e) => update(i, { page: Math.max(0, Math.min(totalPages - 1, Number(e.target.value) - 1)) })}
+                value={shownPlaceOf(state.pages, bm.page) + 1 || ''}
+                onChange={(e) => {
+                  const shown = Math.max(0, Math.min(totalPages - 1, Number(e.target.value) - 1))
+                  const pageIndex = state.pages[placeOfShownPage(state.pages, shown)]?.pageIndex ?? -1
+                  if (pageIndex >= 0) update(i, { page: pageIndex })
+                  else setStatus('This page is not in the file yet. Save first, then try again.')
+                }}
                 style={{
                   width: 40, padding: '2px 4px', fontSize: 10,
                   background: 'var(--bg-surface)', border: '1px solid var(--border)',

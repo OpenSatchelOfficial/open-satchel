@@ -7,6 +7,7 @@ import {
   type AppUpdateInfo,
   type AppUpdateProgress,
 } from '../services/appUpdater'
+import { askAboutAllUnsaved } from '../lib/actions'
 
 type ToastState =
   | { kind: 'idle' }
@@ -37,6 +38,8 @@ export default function UpdateNoticeToast() {
   if (state.kind === 'idle') return null
 
   async function install(update: AppUpdateInfo) {
+    // The installer can close the app by itself, so ask before it starts.
+    if (!(await askAboutAllUnsaved('when the update restarts the app'))) return
     setState({ kind: 'installing', update, message: 'Preparing update...' })
     try {
       await installPendingAppUpdate((progress) => {
@@ -55,6 +58,7 @@ export default function UpdateNoticeToast() {
   }
 
   async function restart(update: AppUpdateInfo) {
+    if (!(await askAboutAllUnsaved('when the app restarts'))) return
     setState({ kind: 'staged', update, message: 'Restarting...' })
     try {
       await restartToApplyUpdate()

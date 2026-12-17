@@ -40,41 +40,40 @@ so this fallback no longer depends on an external `qpdf` install.
 
 ---
 
-## 2. Exact custom-font fidelity for Standard-14-shaped family names
+## 2. Edited text whose font is not on the computer
 
-**Symptom.** Editing text whose source font name is Standard-14-shaped
-or office-suite-shaped (for example Arial, Calibri, Cambria, Helvetica,
-Times, Courier) can save with the matching Standard-14 family metrics
-instead of embedding the exact installed font file.
+**Symptom.** New letters can look slightly different from the text around
+them when the PDF's own font does not include those letters and the font
+is not installed either. A save is refused, with the letters named, when no
+font on the computer has them.
 
-**Why.** There are two paths now. The pd-lib paragraph fallback in
-`src/services/pdfParagraphEdits.ts` does call `resolveSystemFont()`
-and can embed/subset an installed font. The engine bake path in
-`src/services/pdfEngineBake.ts`, however, first calls
-`isStandard14Family()`. Names such as `calibri`, `arial`, and `cambria`
-are intentionally treated as sans/serif Standard-14-compatible
-families and skip `populateEmbeddedFonts()`, so installing Calibri does
-not automatically make the engine path embed Calibri.
+**Why.** A PDF usually carries only the letters it uses. The engine
+(`src-tauri/src/pdf_engine/draw_fonts.rs`) picks a font for each letter in
+this order: the font the text already has, the same font from the computer,
+a similar one, one that covers many languages, and any font on the page that
+has the letter. Bold and italic are drawn from the regular letters when the
+font has no such style. Every one of these choices is recorded in the save
+report.
 
-**Workarounds (current).**
-
-  1. For non-Standard-14 family names, install the source font on the
-     user's system; `resolveSystemFont()` can pick it up and embed it.
-
-  2. For Arial/Calibri/Cambria-style names, expect Standard-14
-     substitution in the engine bake path unless that classifier is
-     changed.
-
-**Future fix.** If exact installed-font fidelity for Arial/Calibri/
-Cambria matters more than the current compact Standard-14 path, narrow
-`isStandard14Family()` and route those names through embedded-font
-resolution. Keep this separate from PDF/A's
-`pdfa_get_standard14_substitute` flow, which already locates
-Arial/Liberation/DejaVu-style substitutes for archival conversion.
+**Workarounds (current).** Install or import the font the document uses.
 
 ---
 
-## 3. PDF/A-1b conversion of CJK / RTL source PDFs
+## 3. Text that runs in two directions on one page
+
+**Symptom.** When a page has text as the page is shown and also text along
+its side (a margin note, a chart label), the text along the side gets no
+edit box. It can still be searched and redacted.
+
+**Why.** Boxes are measured in one direction for each page
+(`src/services/pdfPageView.ts`): the way the page is shown, or the way most
+of its text reads when none of it is upright.
+
+**Workarounds (current).** Redact the text and add new text in its place.
+
+---
+
+## 4. PDF/A-1b conversion of CJK / RTL source PDFs
 
 **Symptom.** Converting a Chinese / Arabic / Hebrew PDF to PDF/A-1b
 fails veraPDF cross-validation with a font-metrics rule violation.

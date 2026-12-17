@@ -6,6 +6,7 @@
 // but guarantees correct output.
 
 import { PDFDocument } from 'pdf-lib'
+import { copyPagesOnly } from './copyPages'
 import { pdfToImages } from './pdfOps'
 
 export interface FlattenOptions {
@@ -36,12 +37,15 @@ export async function flattenTransparency(
 
   // Create a new PDF with flattened pages
   const outDoc = await PDFDocument.create()
+  const flattened = (i: number) => targetPages.includes(i) && i < pageImages.length
+  const kept = Array.from({ length: pageCount }, (_, i) => i).filter((i) => !flattened(i))
+  const copies = await copyPagesOnly(outDoc, srcDoc, kept)
 
   for (let i = 0; i < pageCount; i++) {
     const srcPage = srcDoc.getPage(i)
     const { width, height } = srcPage.getSize()
 
-    if (targetPages.includes(i) && i < pageImages.length) {
+    if (flattened(i)) {
       // Flatten this page: convert PNG to JPEG, embed as full-page image
       const pngBlob = new Blob([pageImages[i]], { type: 'image/png' })
       const bitmap = await createImageBitmap(pngBlob)
@@ -62,8 +66,7 @@ export async function flattenTransparency(
       page.drawImage(img, { x: 0, y: 0, width, height })
     } else {
       // Copy page as-is (not flattened)
-      const [copied] = await outDoc.copyPages(srcDoc, [i])
-      outDoc.addPage(copied)
+      outDoc.addPage(copies[kept.indexOf(i)])
     }
   }
 

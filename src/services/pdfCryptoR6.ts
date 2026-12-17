@@ -24,6 +24,7 @@
 
 import forge from 'node-forge'
 import { PDFDocument, PDFDict, PDFName, PDFNumber, PDFString, PDFHexString } from 'pdf-lib'
+import { aes256PasswordBytes } from './pdfPasswordBytes'
 
 export interface UpgradeR6Options {
   userPassword?: string
@@ -97,7 +98,7 @@ export async function upgradeR5ToR6(
   // Step 1: Extract the File Encryption Key by decrypting R=5's /UE.
   //   intermediate_key_R5 = SHA-256(password + key_salt)
   //   FEK = AES-256-CBC-decrypt(UE, key=intermediate_key_R5, IV=zero, no padding)
-  const interR5User = sha256(concat(bytesOfPassword(userPw), uKeySalt))
+  const interR5User = sha256(concat(aes256PasswordBytes(userPw), uKeySalt))
   const fek = aes256CbcDecryptNoPad(UEBytes, interR5User, zeroIv())
   if (fek.length !== 32) {
     throw new Error(`upgradeR5ToR6: FEK decrypt produced ${fek.length} bytes (expected 32). Wrong userPassword?`)
@@ -106,14 +107,14 @@ export async function upgradeR5ToR6(
   // Quick sanity-check: recompute /U's first 32 bytes with R=5 hash
   // and compare to the stored U hash. If mismatch, the userPassword
   // we were given doesn't match what zga used.
-  const uHashR5Actual = sha256(concat(bytesOfPassword(userPw), uValidationSalt))
+  const uHashR5Actual = sha256(concat(aes256PasswordBytes(userPw), uValidationSalt))
   if (!bytesEqual(uHashR5Actual, UBytes.slice(0, 32))) {
     throw new Error('upgradeR5ToR6: R=5 /U hash mismatch - userPassword does not match the one zga encrypted with')
   }
 
   // Same verification on owner path. For R=5 /O, the hash is
   // SHA-256(password || validation_salt || U_first_48_bytes).
-  const oHashR5Actual = sha256(concat(bytesOfPassword(ownerPw), oValidationSalt, UBytes))
+  const oHashR5Actual = sha256(concat(aes256PasswordBytes(ownerPw), oValidationSalt, UBytes))
   if (!bytesEqual(oHashR5Actual, OBytes.slice(0, 32))) {
     throw new Error('upgradeR5ToR6: R=5 /O hash mismatch - ownerPassword does not match')
   }
@@ -134,15 +135,15 @@ export async function upgradeR5ToR6(
   //   /OE = AES-256-CBC(FEK, key=intermediate_R6_owner, IV=zero, no pad)
   //
   //   /Perms = AES-256-ECB(16-byte perms block, key=FEK, no pad)  — unchanged across R=5/R=6
-  const newUhash = hashAlgorithm2B(bytesOfPassword(userPw), uValidationSalt, null)
+  const newUhash = hashAlgorithm2B(aes256PasswordBytes(userPw), uValidationSalt, null)
   const newU = concat(newUhash, uValidationSalt, uKeySalt)
-  const interR6User = hashAlgorithm2B(bytesOfPassword(userPw), uKeySalt, null)
+  const interR6User = hashAlgorithm2B(aes256PasswordBytes(userPw), uKeySalt, null)
   const newUE = aes256CbcEncryptNoPad(fek, interR6User, zeroIv())
 
   const u48 = newU  // R=6 spec refers to "U" first 48 bytes for the /O hash.
-  const newOhash = hashAlgorithm2B(bytesOfPassword(ownerPw), oValidationSalt, u48)
+  const newOhash = hashAlgorithm2B(aes256PasswordBytes(ownerPw), oValidationSalt, u48)
   const newO = concat(newOhash, oValidationSalt, oKeySalt)
-  const interR6Owner = hashAlgorithm2B(bytesOfPassword(ownerPw), oKeySalt, u48)
+  const interR6Owner = hashAlgorithm2B(aes256PasswordBytes(ownerPw), oKeySalt, u48)
   const newOE = aes256CbcEncryptNoPad(fek, interR6Owner, zeroIv())
 
   // /Perms is unchanged — it's AES-256-ECB(perms_block, FEK). FEK
@@ -295,11 +296,6 @@ function bytesToHex(b: Uint8Array): string {
   let s = ''
   for (const x of b) s += x.toString(16).padStart(2, '0')
   return s
-}
-function bytesOfPassword(pw: string): Uint8Array {
-  // PDF 2.0 passwords are UTF-8, max 127 bytes. Truncate if longer.
-  const encoded = new TextEncoder().encode(pw)
-  return encoded.length > 127 ? encoded.slice(0, 127) : encoded
 }
 
 /** Decode PDF literal-string escapes. Per PDF 1.7 §7.3.4.2:

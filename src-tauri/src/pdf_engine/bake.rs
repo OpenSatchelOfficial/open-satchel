@@ -16,20 +16,11 @@
 //! (parsed as `#RRGGBB` or a limited set of named colors) and
 //! defaults to white when absent.
 //!
-//! # S5.5-P2 — text emission
+//! # Text
 //!
-//! The overlay now also draws the replacement text using injected
-//! Standard 14 Helvetica. The writer emits a Type1 Helvetica font
-//! object, adds it to the page's `/Resources /Font` under the name
-//! `/Ovl0`, and the overlay references it via `/Ovl0 <size> Tf`.
-//! Helvetica doesn't need to be embedded because every PDF reader
-//! ships it built-in, which keeps the increment small (~80 bytes
-//! per font object).
-//!
-//! Encoding is WinAnsiEncoding. ASCII + Latin-1 characters round-
-//! trip cleanly; CJK, Arabic, and other non-Latin scripts fall back
-//! to the pd-lib bake path because they need CID-keyed fonts with
-//! custom CMaps — that's a whole separate session.
+//! The overlay also draws the replacement text. [`super::draw_fonts`] picks the
+//! fonts: the one the page already has, the same one installed on this computer,
+//! or a similar one, letter by letter.
 //!
 //! Emitted content stream per page (concatenation of per-paragraph
 //! mask + text blocks, each wrapped in a save/restore to isolate
@@ -59,14 +50,17 @@
 //! streams by default, shrinking per-page increments ~2×.
 
 use crate::error::AppError;
-use crate::live::{EditModel, EmbeddedFont, ParagraphEdit, TextAlign};
-use crate::pdf_engine::types::{EmbeddedFontPayload, IncrementalPatch, WriteSummary};
+use crate::commands::font::{usable_fonts, FontInfo};
+use crate::live::{EditModel, ParagraphEdit, TextAlign};
+use crate::pdf_engine::draw_fonts::{is_invisible, Chooser, PageFaces, Wanted};
+use crate::pdf_engine::page_frame::PageFrame;
+use crate::pdf_engine::types::{IncrementalPatch, WriteSummary};
 use crate::pdf_engine::writer::write_incremental;
 use crate::Result;
-use lopdf::{Document, Object, ObjectId};
+use lopdf::{Document, ObjectId};
 use satchel_core::fallback::record;
-use std::collections::HashMap;
-use std::io::Cursor;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Write};
 
 /// Bake an [`EditModel`] into a new PDF via incremental update.
 ///
@@ -97,22 +91,11 @@ pub fn bake_edit_model(
         .collect();
     page_indices.sort_unstable();
 
-    // G3 obsoleted the single-name OVERLAY_FONT_NAME convention —
-    // assign_font_resources now hands out Ovl0/Ovl1/... per Standard
-    // 14 BaseFont variant the page actually needs. The /Ovl prefix
-    // is preserved for back-compat with downstream tools that grep
-    // bake output for paragraph-edit overlays.
-
-    // Per-page heights for coordinate conversion. We parse once
-    // here so the hot loop below doesn't re-parse for each page.
-    // lopdf failures (signed PDFs with xref streams — see S7.5)
-    // degrade gracefully: we still bake, just with the bboxes
-    // taken as PDF-space (the pre-P3 behavior) so tests and any
-    // caller that already converts keep working. The consequence
-    // for frontend callers (CSS-space bboxes) is misplaced edits —
-    // recorded as a degradation, severity fidelity.
-    let page_heights = match read_page_heights(original_bytes) {
-        Ok(heights) => Some(heights),
+    // Without a readable document the boxes are taken as page coordinates. The
+    // writer needs to read it as well, so this is only for what can still be
+    // saved that way.
+    let doc = match Document::load_from(&mut Cursor::new(original_bytes)) {
+        Ok(doc) => Some(doc),
         Err(e) => {
             record(
                 "geometry.page_height_unavailable",
@@ -121,6 +104,8 @@ pub fn bake_edit_model(
             None
         }
     };
+    let page_ids = doc.as_ref().map(Document::get_pages).unwrap_or_default();
+    let mut without_size: Vec<String> = Vec::new();
 
     let mut patches: Vec<IncrementalPatch> = Vec::with_capacity(page_indices.len());
     for page_idx in page_indices {
@@ -128,49 +113,36 @@ pub fn bake_edit_model(
             .pages
             .get(&page_idx)
             .expect("present — filtered above");
-        let page_height = page_heights
-            .as_ref()
-            .and_then(|heights| heights.get(page_idx as usize).copied());
-        // Convert bboxes from the frontend's top-left CSS space to
-        // PDF bottom-left, IF we know the page height. Without a
-        // known height we pass bboxes through unchanged so manual
-        // callers (integration tests, scripts) still work.
+        let page = doc.as_ref().and_then(|doc| Some((doc, *page_ids.get(&(page_idx + 1))?)));
+        let frame = page.map(|(doc, id)| {
+            PageFrame::turned(doc, id, page_edits.rotation).unwrap_or_else(|| {
+                without_size.push((page_idx + 1).to_string());
+                PageFrame::plain(792.0)
+            })
+        });
+        // The app measures from the top left of the page as it is shown.
         let converted: Vec<ParagraphEdit> = page_edits
             .paragraphs
             .iter()
-            .map(|e| convert_edit_bbox_to_pdf_space(e, page_height))
+            .map(|e| convert_edit_bbox_to_pdf_space(e, frame.map(|f| f.height as f32)))
             .collect();
 
-        // G3 + G2: pre-scan the page's edits to figure out which font
-        // variants (Standard 14 + embedded TrueType) this page actually
-        // needs. Each unique resource gets a /OvlN (Standard 14) or
-        // /CuN (embedded) resource name. The overlay stream emits
-        // `/<resname> <size> Tf` per edit + the right text encoding
-        // (literal-string for Std14, hex-CID for embedded).
-        let font_assignments =
-            assign_font_resources_with_embedded(&converted, &model.embedded_fonts);
-
-        let overlay_stream = build_overlay_stream_v2(&converted, &font_assignments)?;
-
-        // Convert font_assignments → writer-side maps.
-        let mut inject_standard14_fonts: HashMap<String, String> = HashMap::new();
-        for (basefont, resource_name) in &font_assignments.basefont_to_resource {
-            inject_standard14_fonts.insert(resource_name.clone(), basefont.clone());
+        let fallback = resolve_family(model.fallback_font.as_deref());
+        let faces = choose_faces(&converted, page, &usable_fonts, fallback)?;
+        let mut overlay_stream = draw_edits(&converted, &faces);
+        if let Some(frame) = frame.filter(|f| !f.is_plain()) {
+            let turn: Vec<String> = frame.to_page().iter().map(|n| fmt_real(*n as f32)).collect();
+            overlay_stream.splice(0..0, format!("q\n{} cm\n", turn.join(" ")).into_bytes());
+            overlay_stream.extend_from_slice(b"Q\n");
         }
-        let inject_embedded_fonts = font_assignments.embedded_to_resource.clone();
 
         patches.push(IncrementalPatch {
             page_index: page_idx,
             overlay_stream,
-            // Legacy field stays None when the new map carries entries —
-            // writer.rs prefers the map. Only kept to satisfy the
-            // struct's required field; see types.rs G3 doc.
             inject_helvetica_font_as: None,
-            inject_standard14_fonts,
-            // G2: embedded TrueType fonts threaded through from the
-            // EditModel.embedded_fonts map. Empty when the page's
-            // edits are all Standard-14.
-            inject_embedded_fonts,
+            inject_standard14_fonts: faces.built_in,
+            inject_embedded_fonts: faces.embedded,
+            shared_fonts: faces.shared,
             // Production path compresses. Integration tests that
             // need to grep stream contents construct IncrementalPatch
             // directly with this flag off.
@@ -179,6 +151,17 @@ pub fn bake_edit_model(
         });
     }
 
+    if !without_size.is_empty() {
+        let suffix = if without_size.len() > 8 { ", …" } else { "" };
+        record(
+            "geometry.media_box_default",
+            format!(
+                "{} page(s) with missing/unreadable MediaBox (pages {}{suffix}); defaulting height to 792pt (US Letter)",
+                without_size.len(),
+                without_size.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            ),
+        );
+    }
     write_incremental(original_bytes, &patches)
 }
 
@@ -200,414 +183,49 @@ fn convert_edit_bbox_to_pdf_space(edit: &ParagraphEdit, page_height: Option<f32>
     }
 }
 
-/// Read each page's height (in PDF points) from the document's
-/// `/MediaBox`. Returns a vector indexed by 0-based page number.
-/// Walks the page tree for inheritance — spec-legal for MediaBox
-/// to be set on an ancestor /Pages node.
-fn read_page_heights(original_bytes: &[u8]) -> Result<Vec<f32>> {
-    let mut cursor = Cursor::new(original_bytes);
-    let doc = Document::load_from(&mut cursor)
-        .map_err(|e| AppError::Pdf(format!("parse for page heights: {e}")))?;
-    let pages = doc.get_pages();
-    let mut heights = Vec::with_capacity(pages.len());
-    // Aggregate to ONE event (verifier finding): per-page records on a
-    // malformed 500-page doc would bloat the report by 500 entries per
-    // engine invocation.
-    let mut defaulted_pages: Vec<u32> = Vec::new();
-    for (num, page_id) in pages.iter() {
-        let h = match media_box_height(&doc, *page_id) {
-            Some(h) => h,
-            None => {
-                defaulted_pages.push(*num);
-                792.0
-            }
-        };
-        heights.push(h);
-    }
-    if !defaulted_pages.is_empty() {
-        let shown: Vec<String> = defaulted_pages
-            .iter()
-            .take(8)
-            .map(|n| n.to_string())
-            .collect();
-        let suffix = if defaulted_pages.len() > 8 { ", …" } else { "" };
-        record(
-            "geometry.media_box_default",
-            format!(
-                "{} page(s) with missing/unreadable MediaBox (pages {}{suffix}); defaulting height to 792pt (US Letter)",
-                defaulted_pages.len(),
-                shown.join(", ")
-            ),
-        );
-    }
-    Ok(heights)
-}
-
-/// Resolve the MediaBox height for `page_id`, following /Parent links
-/// up the Pages tree since MediaBox can be inherited (PDF spec §7.7.3.4).
-/// Falls back to US-Letter height (792pt) if nothing is found —
-/// conservative default that matches most common fixtures.
-fn media_box_height(doc: &Document, page_id: ObjectId) -> Option<f32> {
-    let mut cur = page_id;
-    for _ in 0..16 {
-        let dict = doc.get_dictionary(cur).ok()?;
-        if let Ok(mb) = dict.get(b"MediaBox") {
-            // MediaBox may be an INDIRECT REFERENCE — pdfium's writer
-            // emits it that way after content regeneration (the G9
-            // strip's output), which made every overlay bake on
-            // stripped bytes fall to the 792pt default and visually
-            // LOSE edited text on non-Letter pages (Session-1 A4
-            // visual check). Resolve refs at both the value and the
-            // element level, and accept Integer entries (as_f32 is
-            // Real-only in lopdf).
-            let mb = deref_object(doc, mb);
-            if let Ok(arr) = mb.as_array() {
-                // MediaBox = [x0 y0 x1 y1]. Height = y1 - y0.
-                if arr.len() >= 4 {
-                    let y0 = object_to_f32(doc, &arr[1])?;
-                    let y1 = object_to_f32(doc, &arr[3])?;
-                    return Some(y1 - y0);
-                }
-            }
-        }
-        match dict.get(b"Parent") {
-            Ok(Object::Reference(parent_id)) => cur = *parent_id,
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// Follow a single level of indirection. Returns the input unchanged
-/// for direct objects or dangling references.
-fn deref_object<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
-    match obj {
-        Object::Reference(id) => doc.get_object(*id).unwrap_or(obj),
-        other => other,
-    }
-}
-
-/// Numeric coercion that survives both Integer and Real entries plus
-/// one level of indirection — PDF writers disagree on all three.
-fn object_to_f32(doc: &Document, obj: &Object) -> Option<f32> {
-    match deref_object(doc, obj) {
-        Object::Integer(v) => Some(*v as f32),
-        Object::Real(v) => Some(*v),
-        _ => None,
-    }
-}
-
-/// G3: per-edit Standard 14 BaseFont selection and resource-name
-/// assignment for one page. Each unique BaseFont in use on the page
-/// is assigned a `/Ovl0`, `/Ovl1`, … resource name. The bake stream
-/// emits `/<name> <size> Tf` per edit using the resolved name.
-///
-/// G2-extended: per-edit embedded-font assignment lives alongside
-/// the Standard 14 map. Embedded resource names use the `/Cu0`,
-/// `/Cu1`, … prefix to avoid collision with Standard 14 `/OvlN`.
-struct FontAssignments {
-    /// edit-index → resource name to use for that edit's text block.
-    /// Standard 14 edits get a `/OvlN` name; embedded edits get a
-    /// `/CuN` name (Cu = Custom).
-    per_edit_resource: Vec<String>,
-    /// edit-index → kind, for the bake stream encoder. Standard 14
-    /// emits text via `(literal) Tj`; embedded emits via
-    /// `<HEXCIDS> Tj` plus uses the embedded font's hmtx for width.
-    per_edit_kind: Vec<EditFontKind>,
-    /// Standard 14 BaseFont → resource name. The writer iterates this
-    /// to emit one Type1 font dict per entry.
-    basefont_to_resource: std::collections::HashMap<String, String>,
-    /// Embedded resource name → payload. Cloned out of EditModel
-    /// so the per-page bake builds a self-contained patch.
-    embedded_to_resource: std::collections::HashMap<String, EmbeddedFontPayload>,
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)] // Variant fields are inspected via pattern-match,
-                    // not field access — Rust's dead-code analysis
-                    // miscounts these as unread.
-enum EditFontKind {
-    /// Standard 14 path. Width via family-aware AFM table.
-    Standard14 {
-        family: Family,
-        bold: bool,
-        italic: bool,
-    },
-    /// Embedded TTF path. Width via the font's hmtx; text encoded as
-    /// 2-byte CIDs from the cmap.
-    Embedded { font_id: String },
-}
-
 /// G3-extended: which Standard 14 family did the user pick?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
+pub(super) enum Family {
     Helvetica,
     Times,
     Courier,
 }
 
-/// Heuristic: pick a Standard 14 family from a free-form font-family
-/// string. Mirrors what every PDF reader does with the same input —
-/// "Times New Roman" → Times, "Andale Mono" → Courier, anything else
-/// (sans, default, "Calibri", "Arial", ...) → Helvetica.
-fn resolve_family(font_family: Option<&str>) -> Family {
-    let s = font_family.unwrap_or("").to_ascii_lowercase();
-    if s.contains("times")
-        || s.contains("serif")
-        || s.contains("roman")
-        || s.contains("georgia")
-        || s.contains("cambria")
-    {
-        Family::Times
-    } else if s.contains("courier")
-        || s.contains("mono")
-        || s.contains("consolas")
-        || s.contains("menlo")
-        || s.contains("inconsolata")
-        || s.contains("fixed")
-    {
+/// The built-in family closest to a font name: "Times New Roman" → Times,
+/// "Andale Mono" → Courier, anything else → Helvetica.
+///
+/// Only the first name of a list counts. Lists of sans fonts all end in
+/// "sans-serif", which is not a serif font either.
+pub(super) fn resolve_family(font_family: Option<&str>) -> Family {
+    const TYPEWRITER: [&str; 7] =
+        ["courier", "mono", "consolas", "menlo", "inconsolata", "fixed", "typewriter"];
+    const SERIF: [&str; 14] = [
+        "times", "serif", "roman", "georgia", "cambria", "garamond", "palatino", "bookman",
+        "book antiqua", "baskerville", "caslon", "didot", "minion", "constantia",
+    ];
+    let name = primary_family(font_family.unwrap_or("")).to_ascii_lowercase();
+    if TYPEWRITER.iter().any(|word| name.contains(word)) && !name.contains("monotype") {
         Family::Courier
+    } else if SERIF.iter().any(|word| name.contains(word)) && !name.contains("sans") {
+        Family::Times
     } else {
         Family::Helvetica
     }
 }
 
-/// True when a requested family string IS the Standard 14 family it
-/// will resolve to — i.e. using Helvetica/Times/Courier for it is
-/// faithful, not a substitution. Empty/missing counts as faithful
-/// (the designed Helvetica default, nothing was requested). Anything
-/// else (Calibri, Arial, Georgia, custom families…) resolving to a
-/// Standard 14 face is a substitution and must be recorded.
-fn family_is_faithful_standard14(family: &str) -> bool {
-    let s = family.to_ascii_lowercase();
-    s.trim().is_empty()
-        || s.contains("helvetica")
-        || s.contains("times")
-        || s.contains("courier")
-}
-
 /// Primary family from a possibly-CSS-stack family string:
 /// `'Verdanq', -apple-system, Helvetica` → `Verdanq`.
 ///
-/// The `font.substituted` detail format `requested='…'` is PARSED by
-/// the TS severity classifier (saveDegradations.ts severityForArea);
-/// a full stack's own leading quote lands inside the capture and the
-/// classifier — hardened to treat the resulting empty capture as
-/// fidelity — would still lose the family NAME. Emit the primary
-/// token only (mirrors pdfFontResolution.primaryFamily on the TS
-/// side; format pinned by `substitution_detail_format_parses` below).
-fn primary_family(family: &str) -> &str {
+/// The `font.substituted` detail format `requested='…'` is read by the app
+/// (saveDegradations.ts severityForArea), so it has to be the bare name: a list
+/// starts with a quote of its own.
+pub(super) fn primary_family(family: &str) -> &str {
     family
         .split(',')
         .next()
         .unwrap_or("")
         .trim()
         .trim_matches(|c| c == '\'' || c == '"')
-}
-
-/// Map an edit's `(font_family, bold, italic)` to a Standard 14
-/// PostScript BaseFont name.
-///
-/// All 14 variants supported: Helvetica × {regular, Bold, Oblique,
-/// BoldOblique}, Times × {Roman, Bold, Italic, BoldItalic}, Courier
-/// × {regular, Bold, Oblique, BoldOblique}. PDF readers ship every
-/// variant, so no font bytes need to be embedded.
-fn standard14_basefont_for_edit(edit: &ParagraphEdit) -> &'static str {
-    let family = resolve_family(edit.font_family.as_deref());
-    match (family, edit.bold, edit.italic) {
-        (Family::Helvetica, false, false) => "Helvetica",
-        (Family::Helvetica, true, false) => "Helvetica-Bold",
-        (Family::Helvetica, false, true) => "Helvetica-Oblique",
-        (Family::Helvetica, true, true) => "Helvetica-BoldOblique",
-        (Family::Times, false, false) => "Times-Roman",
-        (Family::Times, true, false) => "Times-Bold",
-        (Family::Times, false, true) => "Times-Italic",
-        (Family::Times, true, true) => "Times-BoldItalic",
-        (Family::Courier, false, false) => "Courier",
-        (Family::Courier, true, false) => "Courier-Bold",
-        (Family::Courier, false, true) => "Courier-Oblique",
-        (Family::Courier, true, true) => "Courier-BoldOblique",
-    }
-}
-
-/// Walk one page's edits, pick a Standard 14 BaseFont for each, and
-/// assign distinct `/Ovl0`, `/Ovl1`, … resource names. Edits that
-/// share a BaseFont share a resource name so each variant is emitted
-/// at most once per page.
-///
-/// **Helvetica-only callers** — kept for backward compatibility with
-/// existing tests. New callers in the production bake path use
-/// `assign_font_resources_with_embedded` which threads the EditModel's
-/// embedded_fonts map for G2 routing.
-#[cfg(test)]
-fn assign_font_resources(edits: &[ParagraphEdit]) -> FontAssignments {
-    let empty = HashMap::new();
-    assign_font_resources_with_embedded(edits, &empty)
-}
-
-/// G2-aware assignment. For each edit:
-///   - If `edit.custom_font_id` is set AND a matching entry exists in
-///     `embedded_fonts`, route through the embedded path with a
-///     `/CuN` resource name. The font payload is cloned out for the
-///     resulting patch's `inject_embedded_fonts`.
-///   - Otherwise route through Standard 14 with a `/OvlN` resource.
-fn assign_font_resources_with_embedded(
-    edits: &[ParagraphEdit],
-    embedded_fonts: &HashMap<String, EmbeddedFont>,
-) -> FontAssignments {
-    let mut basefont_to_resource: HashMap<String, String> = HashMap::new();
-    let mut embedded_to_resource: HashMap<String, EmbeddedFontPayload> = HashMap::new();
-    let mut font_id_to_resource: HashMap<String, String> = HashMap::new();
-    let mut per_edit_resource: Vec<String> = Vec::with_capacity(edits.len());
-    let mut per_edit_kind: Vec<EditFontKind> = Vec::with_capacity(edits.len());
-    let mut next_std_index = 0usize;
-    let mut next_emb_index = 0usize;
-
-    for edit in edits {
-        // G2: prefer an embedded font when the edit names one and the
-        // EditModel actually carries it.
-        let embedded: Option<(String, EmbeddedFont)> = match edit.custom_font_id.as_deref() {
-            Some(id) => match embedded_fonts.get(id) {
-                Some(f) => Some((id.to_string(), f.clone())),
-                None => {
-                    // The edit asked for an embedded font but the model
-                    // doesn't carry the payload — Standard-14 fallback
-                    // below. Visible substitution; never silent.
-                    record(
-                        "font.embed_payload_missing",
-                        format!(
-                            "custom_font_id='{id}' paragraph={} has no payload in EditModel.embedded_fonts; falling back to Standard 14",
-                            edit.paragraph_id
-                        ),
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
-        if let Some((font_id, payload)) = embedded {
-            let resource_name = font_id_to_resource
-                .entry(font_id.clone())
-                .or_insert_with(|| {
-                    let n = format!("Cu{}", next_emb_index);
-                    next_emb_index += 1;
-                    embedded_to_resource.insert(
-                        n.clone(),
-                        EmbeddedFontPayload {
-                            bytes: payload.bytes.clone(),
-                            postscript_name: payload.postscript_name.clone(),
-                            bold: payload.bold,
-                            italic: payload.italic,
-                        },
-                    );
-                    n
-                })
-                .clone();
-            per_edit_resource.push(resource_name);
-            per_edit_kind.push(EditFontKind::Embedded { font_id });
-            continue;
-        }
-
-        // Standard 14 fallback.
-        let basefont = standard14_basefont_for_edit(edit).to_string();
-        // Substitution observability: resolve_family collapses any
-        // unknown family (Calibri, Arial, Georgia, …) onto a Standard
-        // 14 face. Record whenever the REQUESTED family isn't genuinely
-        // the Standard 14 family we end up using. Empty/missing family
-        // is the designed default (Helvetica), not a substitution.
-        let requested = edit.font_family.as_deref().unwrap_or("");
-        if !family_is_faithful_standard14(requested) {
-            record(
-                "font.substituted",
-                format!(
-                    "requested='{}' used='{basefont}' paragraph={}",
-                    primary_family(requested),
-                    edit.paragraph_id
-                ),
-            );
-        }
-        let resource = basefont_to_resource
-            .entry(basefont)
-            .or_insert_with(|| {
-                let n = format!("Ovl{}", next_std_index);
-                next_std_index += 1;
-                n
-            })
-            .clone();
-        per_edit_resource.push(resource);
-        per_edit_kind.push(EditFontKind::Standard14 {
-            family: resolve_family(edit.font_family.as_deref()),
-            bold: edit.bold,
-            italic: edit.italic,
-        });
-    }
-    FontAssignments {
-        per_edit_resource,
-        per_edit_kind,
-        basefont_to_resource,
-        embedded_to_resource,
-    }
-}
-
-/// G3 overlay-stream builder. Replaces `build_overlay_stream` —
-/// emits one block per edit with the right resource name based on
-/// per-edit font assignments. Same alignment + multi-line logic as
-/// pre-G3 (G1 line splitting + Tw justify); only the `/<name> <size> Tf`
-/// switches per variant.
-fn build_overlay_stream_v2(
-    edits: &[ParagraphEdit],
-    assignments: &FontAssignments,
-) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(edits.len() * 160);
-    for (i, edit) in edits.iter().enumerate() {
-        let (bg_r, bg_g, bg_b) = resolve_color_or_default(
-            edit.background_color.as_deref(),
-            (1.0, 1.0, 1.0),
-            &edit.paragraph_id,
-            "background",
-        );
-        let (fg_r, fg_g, fg_b) = resolve_color_or_default(
-            edit.color.as_deref(),
-            (0.0, 0.0, 0.0),
-            &edit.paragraph_id,
-            "text",
-        );
-        let has_text = !edit.new_text.is_empty();
-        let resource_name = assignments
-            .per_edit_resource
-            .get(i)
-            .cloned()
-            .unwrap_or_else(|| "Ovl0".to_string());
-        let kind = assignments
-            .per_edit_kind
-            .get(i)
-            .cloned()
-            .unwrap_or(EditFontKind::Standard14 {
-                family: Family::Helvetica,
-                bold: false,
-                italic: false,
-            });
-        // G2: when this edit routes through an embedded font, look up
-        // its payload so write_edit_block can use the cmap + hmtx.
-        let embedded_payload = match &kind {
-            EditFontKind::Embedded { .. } => assignments.embedded_to_resource.get(&resource_name),
-            _ => None,
-        };
-        ensure_replacement_text_encodable(edit, embedded_payload)?;
-        let _ = write_edit_block(
-            &mut out,
-            edit,
-            (bg_r, bg_g, bg_b),
-            if has_text {
-                Some((fg_r, fg_g, fg_b))
-            } else {
-                None
-            },
-            &resource_name,
-            embedded_payload,
-        );
-    }
-    Ok(out)
 }
 
 /// Resolve an optional color spec with a recorded degradation when a
@@ -634,517 +252,387 @@ fn resolve_color_or_default(
     }
 }
 
-fn ensure_replacement_text_encodable(
-    edit: &ParagraphEdit,
-    embedded: Option<&EmbeddedFontPayload>,
-) -> Result<()> {
-    if edit.new_text.is_empty() {
-        return Ok(());
-    }
+type Color = (f32, f32, f32);
 
-    let wanted = edit
-        .new_text
-        .chars()
-        .filter(|c| *c != '\n' && *c != '\r')
-        .count();
-    if wanted == 0 {
-        return Ok(());
-    }
-
-    let normalized = edit.new_text.replace("\r\n", "\n").replace('\r', "\n");
-    let encoded: usize = if let Some(payload) = embedded {
-        let face = ttf_parser::Face::parse(&payload.bytes, 0).ok();
-        normalized
-            .split('\n')
-            .map(|line| match encode_cids(line, face.as_ref()) {
-                LineEncoding::Cids(cids) => cids.len() / 2,
-                LineEncoding::WinAnsi(bytes) => bytes.len(),
-            })
-            .sum()
-    } else {
-        normalized
-            .split('\n')
-            .map(|line| encode_winansi(line).len())
-            .sum()
-    };
-
-    if encoded < wanted {
-        return Err(AppError::Pdf(format!(
-            "paragraph overlay fallback cannot encode replacement text for {} \
-             (encoded {encoded}/{wanted} glyphs); refusing a mask-only or partial-text save",
-            edit.paragraph_id,
-        )));
-    }
-    Ok(())
+/// How a letter looks, apart from its font.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+    size: f32,
+    color: Color,
 }
 
-/// Concatenate per-paragraph mask-rect + text-draw blocks into a
-/// single content-stream body. Each block sits inside `q…Q` so its
-/// graphics state can't leak into the next. Returns the stream bytes
-/// plus a flag indicating whether any edit produced a text-draw
-/// block (which means the writer needs to inject the Helvetica font).
-///
-/// **G3 NOTE:** this is the legacy single-font builder. New callers
-/// should use `build_overlay_stream_v2` + `assign_font_resources` so
-/// bold/italic variants get their own Type1 font dicts. This function
-/// is kept for back-compat with the existing test suite — it always
-/// uses /Helvetica regardless of edit flags.
-///
-/// **Session-1 audit:** test-only. Unlike the v2 builder it is NOT
-/// guarded by `ensure_replacement_text_encodable`, so it must never
-/// return to production — gated `#[cfg(test)]` to make that a
-/// compile-time fact rather than a convention.
-#[cfg(test)]
-fn build_overlay_stream(edits: &[ParagraphEdit], overlay_font_name: &str) -> (Vec<u8>, bool) {
-    let mut out = Vec::with_capacity(edits.len() * 160);
-    let mut needs_font = false;
-    for edit in edits {
-        let (bg_r, bg_g, bg_b) =
-            parse_color(edit.background_color.as_deref()).unwrap_or((1.0, 1.0, 1.0));
-        let (fg_r, fg_g, fg_b) = parse_color(edit.color.as_deref()).unwrap_or((0.0, 0.0, 0.0));
-        let has_text = !edit.new_text.is_empty();
-        let emitted_text = write_edit_block(
-            &mut out,
-            edit,
-            (bg_r, bg_g, bg_b),
-            if has_text {
-                Some((fg_r, fg_g, fg_b))
-            } else {
-                None
-            },
-            overlay_font_name,
-            None, // legacy callers always Standard 14
-        )
-        .unwrap_or(false);
-        if emitted_text {
-            needs_font = true;
+/// A letter and the font that draws it.
+#[derive(Debug, Clone, Copy)]
+struct Letter {
+    c: char,
+    face: usize,
+    look: Look,
+    width: f32,
+}
+
+type Line = Vec<Letter>;
+
+fn width_of(letters: &[Letter]) -> f32 {
+    letters.iter().map(|l| l.width).sum()
+}
+
+/// The replacement text in pieces that look the same.
+fn styled_text(edit: &ParagraphEdit) -> Vec<(Look, &str)> {
+    let color = |spec: Option<&str>| {
+        resolve_color_or_default(spec, (0.0, 0.0, 0.0), &edit.paragraph_id, "text")
+    };
+    let whole = Look {
+        bold: edit.bold,
+        italic: edit.italic,
+        underline: edit.underline,
+        strikethrough: edit.strikethrough,
+        size: edit.font_size,
+        color: color(edit.color.as_deref()),
+    };
+    if edit.runs.is_empty() {
+        return vec![(whole, &edit.new_text)];
+    }
+    let of_run = |run: &crate::live::StyledRun| Look {
+        bold: run.bold.unwrap_or(whole.bold),
+        italic: run.italic.unwrap_or(whole.italic),
+        underline: run.underline.unwrap_or(whole.underline),
+        strikethrough: run.strikethrough.unwrap_or(whole.strikethrough),
+        size: run.font_size.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(whole.size),
+        color: run.color.as_deref().map_or(whole.color, |c| color(Some(c))),
+    };
+    edit.runs.iter().map(|run| (of_run(run), run.text.as_str())).collect()
+}
+
+/// Picks the fonts for everything that is drawn on one page.
+fn choose_faces(
+    edits: &[ParagraphEdit],
+    page: Option<(&Document, ObjectId)>,
+    installed: &dyn Fn() -> Vec<FontInfo>,
+    fallback: Family,
+) -> Result<PageFaces> {
+    let mut chooser = Chooser::new(page, installed);
+    chooser.fallback = fallback;
+    for (i, edit) in edits.iter().enumerate() {
+        let mut styles: BTreeMap<(bool, bool), BTreeSet<char>> = BTreeMap::new();
+        for (look, text) in styled_text(edit) {
+            let letters = text.chars().filter(|c| !is_invisible(*c));
+            styles.entry((look.bold, look.italic)).or_default().extend(letters);
+        }
+        for ((bold, italic), letters) in styles.into_iter().filter(|(_, l)| !l.is_empty()) {
+            let wanted = Wanted {
+                edit: i,
+                paragraph: &edit.paragraph_id,
+                family: edit.font_family.as_deref().unwrap_or(""),
+                bold,
+                italic,
+                letters,
+            };
+            // The app reads the letters from this message, see
+            // `undrawableLetters` in pdfEngineBake.ts.
+            chooser.choose(&wanted).map_err(|missing| {
+                let codes: Vec<String> =
+                    missing.iter().map(|c| format!("U+{:04X}", u32::from(*c))).collect();
+                AppError::Pdf(format!(
+                    "no font can draw {} in paragraph {}",
+                    codes.join(" "),
+                    edit.paragraph_id
+                ))
+            })?;
         }
     }
-    (out, needs_font)
+    chooser.finish()
 }
 
-/// Writes one edit's mask + text block. Returns `true` iff a text
-/// block (BT/ET with Tj) was actually emitted. Callers use that flag
-/// to decide whether the writer needs to inject the Helvetica font —
-/// if every edit drops all characters during WinAnsi encoding, no
-/// font resource is needed and the increment stays one object smaller.
-///
-/// G1: alignment beyond `left`. We split `new_text` on `\n` and emit
-/// one Tj per line, computing each line's WinAnsi-encoded width and
-/// shifting the baseline x to honor `edit.align`:
-///   - Left   (default): baseline_x = bbox.x + dx
-///   - Right:           baseline_x = bbox.x + dx + (bbox.w - line_w)
-///   - Center:          baseline_x = bbox.x + dx + (bbox.w - line_w)/2
-///   - Justify:         baseline_x = bbox.x + dx, but inter-word
-///                      spacing is widened via `Tw` for non-last lines
-///                      so the line spans the full bbox width.
-/// Line widths are computed from the embedded Helvetica AFM table
-/// (see `helvetica_advance`) — same numbers Adobe Reader and Acrobat
-/// use, so visual placement matches a native Acrobat re-render.
-fn write_edit_block(
+/// One block per edit: cover the old text, draw the new.
+fn draw_edits(edits: &[ParagraphEdit], faces: &PageFaces) -> Vec<u8> {
+    let mut out = Vec::with_capacity(edits.len() * 160);
+    for (i, edit) in edits.iter().enumerate() {
+        draw_edit(&mut out, i, edit, faces).expect("writing to memory does not fail");
+    }
+    out
+}
+
+/// Same with built-in Helvetica for everything, and whether it drew any text.
+#[cfg(test)]
+fn build_overlay_stream(edits: &[ParagraphEdit], resource: &str) -> (Vec<u8>, bool) {
+    let stream = draw_edits(edits, &PageFaces::helvetica_as(resource));
+    let drew_text = String::from_utf8_lossy(&stream).contains("BT\n");
+    (stream, drew_text)
+}
+
+/// Puts the text in lines, with a font for every letter.
+fn set_in_lines(index: usize, edit: &ParagraphEdit, faces: &PageFaces) -> Vec<Line> {
+    let mut lines: Vec<Line> = vec![Vec::new()];
+    let mut dropped = 0;
+    for (look, text) in styled_text(edit) {
+        for c in text.chars() {
+            if c == '\n' {
+                lines.push(Vec::new());
+                continue;
+            }
+            if is_invisible(c) {
+                continue;
+            }
+            let line = lines.last_mut().expect("starts with one");
+            // A space stays in the font before it, which keeps words together.
+            let before = line.last().filter(|l| c == ' ' && l.look == look).map(|l| l.face);
+            let face = before
+                .filter(|face| faces.faces[*face].glyph(c).is_some())
+                .or_else(|| faces.face_for(index, look.bold, look.italic, c));
+            match face.and_then(|face| Some((face, faces.faces[face].glyph(c)?.1))) {
+                Some((face, width)) => {
+                    line.push(Letter { c, face, look, width: width * look.size / 1000.0 });
+                }
+                None => dropped += 1,
+            }
+        }
+    }
+    if dropped > 0 {
+        // `choose_faces` refuses such text, so this is a bug when it happens.
+        record(
+            "encoding.char_dropped",
+            format!("paragraph {}: {dropped} characters have no font and were dropped", edit.paragraph_id),
+        );
+    }
+    if edit.runs.is_empty() {
+        return lines;
+    }
+    lines.iter().flat_map(|line| wrap(line, edit.bbox.width)).collect()
+}
+
+/// Breaks a line at spaces so that it fits.
+fn wrap(line: &[Letter], width: f32) -> Vec<Line> {
+    // The screen measures with a font of its own, so a hair over still fits.
+    let room = width * 1.02 + 1.0;
+    let mut out = Vec::new();
+    let mut rest = line;
+    loop {
+        let mut used = 0.0;
+        let over = rest.iter().position(|l| {
+            used += l.width;
+            used > room && l.c != ' '
+        });
+        let first_word = rest.iter().position(|l| l.c != ' ').unwrap_or(0);
+        let space = over.and_then(|over| {
+            let before = rest[..over].iter().rposition(|l| l.c == ' ').filter(|at| *at > first_word);
+            // One word longer than the line stays whole.
+            before.or_else(|| rest[over..].iter().position(|l| l.c == ' ').map(|at| over + at))
+        });
+        let Some(space) = space else {
+            out.push(rest.to_vec());
+            return out;
+        };
+        let end = rest[..space].iter().rposition(|l| l.c != ' ').map_or(0, |at| at + 1);
+        out.push(rest[..end].to_vec());
+        let next = rest[space..].iter().position(|l| l.c != ' ').map_or(rest.len(), |at| space + at);
+        rest = &rest[next..];
+        if rest.is_empty() {
+            return out;
+        }
+    }
+}
+
+/// Writes one edit: a box over the old text, then the new text.
+fn draw_edit(
     out: &mut Vec<u8>,
+    index: usize,
     edit: &ParagraphEdit,
-    bg_color: (f32, f32, f32),
-    fg_color: Option<(f32, f32, f32)>,
-    overlay_font_name: &str,
-    embedded: Option<&EmbeddedFontPayload>,
-) -> std::io::Result<bool> {
-    use std::io::Write;
+    faces: &PageFaces,
+) -> std::io::Result<()> {
+    let rgb = |(r, g, b): Color| format!("{} {} {}", fmt_real(r), fmt_real(g), fmt_real(b));
+    let cover = resolve_color_or_default(
+        edit.background_color.as_deref(),
+        (1.0, 1.0, 1.0),
+        &edit.paragraph_id,
+        "background",
+    );
+    // Add Text boxes pass a zero-sized maskBbox, as there is nothing to cover.
+    let mask = edit.mask_bbox.as_ref().unwrap_or(&edit.bbox);
     writeln!(out, "q")?;
-    // Mask rect — always emitted. Add Text boxes pass a zero-sized
-    // maskBbox from the frontend so there is no source area to erase.
-    writeln!(
-        out,
-        "{} {} {} rg",
-        fmt_real(bg_color.0),
-        fmt_real(bg_color.1),
-        fmt_real(bg_color.2)
-    )?;
+    writeln!(out, "{} rg", rgb(cover))?;
     writeln!(
         out,
         "{} {} {} {} re",
-        fmt_real(edit.mask_bbox.as_ref().unwrap_or(&edit.bbox).x),
-        fmt_real(edit.mask_bbox.as_ref().unwrap_or(&edit.bbox).y),
-        fmt_real(edit.mask_bbox.as_ref().unwrap_or(&edit.bbox).width),
-        fmt_real(edit.mask_bbox.as_ref().unwrap_or(&edit.bbox).height)
+        fmt_real(mask.x),
+        fmt_real(mask.y),
+        fmt_real(mask.width),
+        fmt_real(mask.height)
     )?;
     writeln!(out, "f")?;
 
-    // Text draw (if any)
-    let mut emitted_text = false;
-    if let Some((r, g, b)) = fg_color {
-        let (dx, dy) = match edit.position_delta {
-            Some(ref d) => (d.dx, d.dy),
-            None => (0.0, 0.0),
-        };
-        // G2: when an embedded font payload is supplied, encode each
-        // line as 2-byte CIDs via the font's cmap; otherwise fall
-        // through to WinAnsi byte encoding for Standard 14.
-        let line_encodings: Vec<LineEncoding> = if let Some(payload) = embedded {
-            let face = ttf_parser::Face::parse(&payload.bytes, 0).ok();
-            edit.new_text
-                .split('\n')
-                .map(|line| encode_cids(line, face.as_ref()))
-                .collect()
-        } else {
-            // Backwards-compat WinAnsi path for Standard 14.
-            edit.new_text
-                .split('\n')
-                .map(|line| LineEncoding::WinAnsi(encode_winansi(line)))
-                .collect()
-        };
-        let lines: Vec<Vec<u8>> = line_encodings
-            .iter()
-            .map(|enc| match enc {
-                LineEncoding::WinAnsi(b) => b.clone(),
-                // CID encoding's "bytes" for emptiness check is the
-                // raw 2-byte CID stream; empty == no glyphs to draw.
-                LineEncoding::Cids(cids) => cids.clone(),
-            })
-            .collect();
+    let lines = set_in_lines(index, edit, faces);
+    let Some(last_text) = lines.iter().rposition(|line| !line.is_empty()) else {
+        return writeln!(out, "Q");
+    };
 
-        // Tripwire: the v2 production path is guarded by
-        // ensure_replacement_text_encodable (errors before reaching
-        // here), so a drop detected at emission means the guard was
-        // bypassed — record it so a silent character loss can never
-        // pass a strict gate unnoticed.
-        let wanted_glyphs = edit
-            .new_text
-            .chars()
-            .filter(|c| *c != '\n' && *c != '\r')
-            .count();
-        let encoded_glyphs: usize = line_encodings
-            .iter()
-            .map(|enc| match enc {
-                LineEncoding::WinAnsi(b) => b.len(),
-                LineEncoding::Cids(cids) => cids.len() / 2,
-            })
-            .sum();
-        if encoded_glyphs < wanted_glyphs {
+    // A drag moves the text, not the box over the old text. It is measured with
+    // y down, as on the screen.
+    let (dx, dy) = edit.position_delta.as_ref().map_or((0.0, 0.0), |d| (d.dx, d.dy));
+    let (left, top) = (edit.bbox.x + dx, edit.bbox.y + edit.bbox.height - dy);
+    let align = edit.align.unwrap_or(TextAlign::Left);
+    let spacing = edit.line_height.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.2);
+
+    /// Where a line goes, and how much wider its spaces get.
+    struct Place {
+        x: f32,
+        y: f32,
+        extra: f32,
+    }
+    let mut places: Vec<Place> = Vec::with_capacity(lines.len());
+    let mut y = top;
+    for (i, line) in lines.iter().enumerate() {
+        let size = line.iter().map(|l| l.look.size).reduce(f32::max).unwrap_or(edit.font_size);
+        // The app's boxes start one font size above the first baseline.
+        y -= if i == 0 { size } else { size * spacing };
+        let natural = width_of(line);
+        let room = edit.bbox.width - natural;
+        let spaces = line.iter().filter(|l| l.c == ' ').count();
+        let justified = align == TextAlign::Justify && i < last_text && room > 0.0 && natural > 0.0;
+        if justified && spaces == 0 {
             record(
-                "encoding.char_dropped",
+                "layout.justify_no_spaces",
                 format!(
-                    "paragraph {}: {} of {} characters not encodable in the overlay font and dropped",
-                    edit.paragraph_id,
-                    wanted_glyphs - encoded_glyphs,
-                    wanted_glyphs
+                    "paragraph {}: justified line {i} has no spaces; rendered left-aligned",
+                    edit.paragraph_id
                 ),
             );
         }
+        let extra = if justified && spaces > 0 { room / spaces as f32 } else { 0.0 };
+        let x = left
+            + match align {
+                TextAlign::Right => room,
+                TextAlign::Center => room / 2.0,
+                _ => 0.0,
+            };
+        places.push(Place { x, y, extra });
+    }
 
-        // Skip text-draw if NOTHING from the string encoded cleanly.
-        // An empty PDF literal string is valid but wastes a few bytes.
-        let any_line_nonempty = lines.iter().any(|l| !l.is_empty());
-        if any_line_nonempty {
-            writeln!(out, "q")?;
+    // Clipped to the box, made larger where the text needs it: nothing is ever
+    // cut off.
+    let (mut x0, mut x1) = (left, left + edit.bbox.width);
+    let mut y0 = edit.bbox.y - dy;
+    for (line, place) in lines.iter().zip(&places).filter(|(line, _)| !line.is_empty()) {
+        let size = line.iter().map(|l| l.look.size).fold(0.0, f32::max);
+        let overhang = if line.iter().any(|l| l.look.italic) { size * 0.25 } else { 0.0 };
+        x0 = x0.min(place.x);
+        x1 = x1.max(place.x + width_of(line) + overhang);
+        y0 = y0.min(place.y - size * 0.3);
+    }
+    writeln!(out, "q")?;
+    writeln!(
+        out,
+        "{} {} {} {} re",
+        fmt_real(x0),
+        fmt_real(y0),
+        fmt_real(x1 - x0),
+        fmt_real(top - y0)
+    )?;
+    writeln!(out, "W")?;
+    writeln!(out, "n")?;
+
+    let mut color = lines.iter().flatten().next().expect("has text").look.color;
+    writeln!(out, "{} rg", rgb(color))?;
+    writeln!(out, "BT")?;
+    let mut font: Option<(usize, f32)> = None;
+    let (mut spacing_now, mut thick) = (0.0, false);
+    // Lines under and through the text: from, baseline, width and look.
+    let mut rules: Vec<(f32, f32, f32, Look)> = Vec::new();
+    for (line, place) in lines.iter().zip(&places) {
+        let mut x = place.x;
+        for piece in line.chunk_by(|a, b| a.face == b.face && a.look == b.look) {
+            let (face, look) = (&faces.faces[piece[0].face], piece[0].look);
+            if font != Some((piece[0].face, look.size)) {
+                font = Some((piece[0].face, look.size));
+                writeln!(out, "/{} {} Tf", face.resource, fmt_real(look.size))?;
+            }
+            if look.color != color {
+                color = look.color;
+                writeln!(out, "{} rg", rgb(color))?;
+            }
+            if face.embolden {
+                // Bold without a bold font: the outline is drawn as well.
+                writeln!(out, "{} RG {} w 2 Tr", rgb(color), fmt_real(look.size / 30.0))?;
+            } else if thick {
+                writeln!(out, "0 Tr")?;
+            }
+            thick = face.embolden;
+            let spacing = if face.one_byte { place.extra } else { 0.0 };
+            if spacing != spacing_now {
+                spacing_now = spacing;
+                writeln!(out, "{} Tw", fmt_real(spacing))?;
+            }
+            let slant = if face.skew { 0.21 } else { 0.0 };
             writeln!(
                 out,
-                "{} {} {} {} re",
-                fmt_real(edit.bbox.x + dx),
-                fmt_real(edit.bbox.y - dy),
-                fmt_real(edit.bbox.width),
-                fmt_real(edit.bbox.height)
+                "1 0 {} 1 {} {} Tm",
+                fmt_real(slant),
+                fmt_real(x),
+                fmt_real(place.y)
             )?;
-            writeln!(out, "W")?;
-            writeln!(out, "n")?;
-            writeln!(out, "{} {} {} rg", fmt_real(r), fmt_real(g), fmt_real(b))?;
-            writeln!(out, "BT")?;
-            writeln!(
-                out,
-                "/{} {} Tf",
-                overlay_font_name,
-                fmt_real(edit.font_size)
-            )?;
-
-            // Baseline placement: bbox in PDF-space has origin at
-            // bottom-left, so `y + height` is the top. Typical
-            // Helvetica cap-height is ~70% of em-size; sit the first
-            // line's baseline at `top - font_size * 0.85` so ascenders
-            // land inside the bbox.
-            //
-            // When the paragraph was dragged, `position_delta` carries
-            // the translation in viewport coords (y-down). Convert to
-            // PDF coords by negating dy so "drag down" = smaller PDF y.
-            // The mask rect above STAYS at the original bbox so it
-            // covers the unmoved original glyphs; only the new text is
-            // drawn and clipped at the offset position.
-            let first_baseline_y = edit.bbox.y + edit.bbox.height - edit.font_size * 0.85 - dy;
-            // Default Helvetica leading is 1.2× em — matches what
-            // Acrobat / Word emit when the user hits Enter. User
-            // line-spacing changes ride in `line_height`.
-            let line_height_multiplier = edit
-                .line_height
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(1.2);
-            let line_height = edit.font_size * line_height_multiplier;
-            let align = edit.align.unwrap_or(TextAlign::Left);
-            // Index of the LAST non-empty line. Justify treats this
-            // line as left-aligned (standard typesetting rule —
-            // justifying the last line of a paragraph leaves huge
-            // ugly gaps).
-            let last_nonempty_idx = lines
-                .iter()
-                .enumerate()
-                .rfind(|(_, l)| !l.is_empty())
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-
-            // Track whether we've issued a non-zero `Tw` so we know
-            // to reset it before emitting a non-justified line.
-            let mut tw_active = false;
-            let mut text_decorations: Vec<(f32, f32, f32)> = Vec::new();
-
-            // G1-extended: pick the right per-family AFM table based on
-            // the edit's resolved family + bold flag. For embedded
-            // fonts, width comes from the TTF's hmtx table (computed
-            // inside text_width_embedded). Italic shares widths with
-            // regular per Adobe AFM and per typical TTF design.
-            let edit_family = resolve_family(edit.font_family.as_deref());
-            let embedded_face = embedded.and_then(|p| ttf_parser::Face::parse(&p.bytes, 0).ok());
-
-            for (i, line_enc) in line_encodings.iter().enumerate() {
-                let line_bytes: &[u8] = match line_enc {
-                    LineEncoding::WinAnsi(b) => b,
-                    LineEncoding::Cids(c) => c,
-                };
-                if line_bytes.is_empty() {
-                    continue;
-                }
-                // Width: AFM table for Standard 14, TTF hmtx for embed.
-                let natural_w = match line_enc {
-                    LineEncoding::WinAnsi(b) => {
-                        text_width(edit_family, edit.bold, edit.italic, b, edit.font_size)
-                    }
-                    LineEncoding::Cids(cids) => {
-                        text_width_embedded(cids, embedded_face.as_ref(), edit.font_size)
-                    }
-                };
-                let is_last_text_line = i == last_nonempty_idx;
-
-                // Justify: widen each space character so the line
-                // spans the full bbox width. PDF's `Tw` operator adds
-                // a fixed amount to every space (encoding 0x20) when
-                // the text is rendered — exactly what we need here.
-                // Note: under Identity-H, "space" is the cmap-mapped
-                // glyph for U+0020. Tw still applies to that glyph
-                // (per PDF spec §9.4.4), so the operator works for
-                // embedded fonts too.
-                let mut alignment_offset = 0.0_f32;
-                if matches!(align, TextAlign::Justify)
-                    && !is_last_text_line
-                    && natural_w < edit.bbox.width
-                {
-                    // For embedded (CID) lines, count space-glyph
-                    // occurrences via the cmap; for WinAnsi, count
-                    // 0x20 bytes directly.
-                    let space_count = match line_enc {
-                        LineEncoding::WinAnsi(b) => b.iter().filter(|&&x| x == 0x20).count() as f32,
-                        LineEncoding::Cids(cids) => {
-                            count_space_cids(cids, embedded_face.as_ref()) as f32
-                        }
-                    };
-                    if space_count > 0.0 {
-                        let extra_per_space = (edit.bbox.width - natural_w) / space_count;
-                        writeln!(out, "{} Tw", fmt_real(extra_per_space))?;
-                        tw_active = true;
-                    } else {
-                        // No spaces to widen — fall back to left.
-                        record(
-                            "layout.justify_no_spaces",
-                            format!(
-                                "paragraph {}: justified line {} has no spaces; rendered left-aligned",
-                                edit.paragraph_id, i
-                            ),
-                        );
-                        if tw_active {
-                            writeln!(out, "0 Tw")?;
-                            tw_active = false;
-                        }
-                    }
-                } else {
-                    // Reset Tw before any non-justify line so the
-                    // previously widened spacing doesn't bleed
-                    // through.
-                    if tw_active {
-                        writeln!(out, "0 Tw")?;
-                        tw_active = false;
-                    }
-                    alignment_offset = match align {
-                        TextAlign::Right => edit.bbox.width - natural_w,
-                        TextAlign::Center => (edit.bbox.width - natural_w) / 2.0,
-                        // Justify-last-line and Left both anchor at 0.
-                        _ => 0.0,
-                    };
-                }
-
-                let baseline_x = edit.bbox.x + dx + alignment_offset;
-                let baseline_y = first_baseline_y - (i as f32) * line_height;
-                writeln!(
-                    out,
-                    "1 0 0 1 {} {} Tm",
-                    fmt_real(baseline_x),
-                    fmt_real(baseline_y)
-                )?;
-                // Emit text per encoding:
-                //   - WinAnsi → `(text) Tj` with PDF-string escaping
-                //   - CIDs    → `<HEX> Tj` (2 bytes per CID, big-endian)
-                match line_enc {
-                    LineEncoding::WinAnsi(b) => {
-                        out.push(b'(');
-                        out.extend_from_slice(&escape_pdf_string(b));
-                        out.extend_from_slice(b") Tj\n");
-                    }
-                    LineEncoding::Cids(cids) => {
-                        out.push(b'<');
-                        for byte in cids {
-                            out.extend_from_slice(format!("{:02X}", byte).as_bytes());
-                        }
-                        out.extend_from_slice(b"> Tj\n");
-                    }
-                }
-                if edit.underline || edit.strikethrough {
-                    let decoration_width = if matches!(align, TextAlign::Justify)
-                        && !is_last_text_line
-                        && natural_w < edit.bbox.width
+            // Word spacing only works on one-byte spaces; elsewhere the space
+            // itself is followed by a move.
+            let codes = |letters: &[Letter]| -> Vec<u8> {
+                letters.iter().filter_map(|l| face.glyph(l.c)).flat_map(|(code, _)| code.to_vec()).collect()
+            };
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
+            if face.one_byte {
+                out.push(b'(');
+                out.extend_from_slice(&escape_pdf_string(&codes(piece)));
+                out.extend_from_slice(b") Tj\n");
+            } else if place.extra == 0.0 {
+                writeln!(out, "<{}> Tj", hex(&codes(piece)))?;
+            } else {
+                let step = fmt_real(-place.extra * 1000.0 / look.size);
+                let words: Vec<String> =
+                    piece.split_inclusive(|l| l.c == ' ').map(|word| {
+                        let spaced = word.last().is_some_and(|l| l.c == ' ');
+                        format!("<{}>{}", hex(&codes(word)), if spaced { &step } else { "" })
+                    }).collect();
+                writeln!(out, "[{}] TJ", words.concat())?;
+            }
+            let spaces = piece.iter().filter(|l| l.c == ' ').count();
+            let width = width_of(piece) + place.extra * spaces as f32;
+            if look.underline || look.strikethrough {
+                match rules.last_mut() {
+                    Some((from, at, wide, same))
+                        if *same == look && *at == place.y && (*from + *wide - x).abs() < 0.01 =>
                     {
-                        edit.bbox.width
-                    } else {
-                        natural_w.min(edit.bbox.width).max(0.0)
-                    };
-                    text_decorations.push((baseline_x, baseline_y, decoration_width));
-                }
-                emitted_text = true;
-            }
-
-            // Reset Tw at the end of the BT/ET block so the value
-            // can't leak to other paragraphs even if the q/Q outer
-            // wrap didn't fully reset text-state on every reader
-            // (some old readers keep Tw scoped to BT/ET, not q/Q).
-            if tw_active {
-                writeln!(out, "0 Tw")?;
-            }
-
-            writeln!(out, "ET")?;
-            if !text_decorations.is_empty() {
-                let thickness = (edit.font_size / 16.0).max(0.5);
-                writeln!(out, "{} w", fmt_real(thickness))?;
-                writeln!(out, "{} {} {} RG", fmt_real(r), fmt_real(g), fmt_real(b))?;
-                for (baseline_x, baseline_y, width) in text_decorations {
-                    if width <= 0.0 {
-                        continue;
+                        *wide += width;
                     }
-                    if edit.underline {
-                        let y = baseline_y - edit.font_size * 0.12;
-                        writeln!(
-                            out,
-                            "{} {} m {} {} l S",
-                            fmt_real(baseline_x),
-                            fmt_real(y),
-                            fmt_real(baseline_x + width),
-                            fmt_real(y)
-                        )?;
-                    }
-                    if edit.strikethrough {
-                        let y = baseline_y + edit.font_size * 0.32;
-                        writeln!(
-                            out,
-                            "{} {} m {} {} l S",
-                            fmt_real(baseline_x),
-                            fmt_real(y),
-                            fmt_real(baseline_x + width),
-                            fmt_real(y)
-                        )?;
-                    }
+                    _ => rules.push((x, place.y, width, look)),
                 }
             }
-            writeln!(out, "Q")?;
+            x += width;
+        }
+    }
+    if spacing_now != 0.0 {
+        writeln!(out, "0 Tw")?;
+    }
+    if thick {
+        writeln!(out, "0 Tr")?;
+    }
+    writeln!(out, "ET")?;
+
+    let mut pen: Option<(f32, Color)> = None;
+    for (x, y, width, look) in rules {
+        if pen != Some((look.size, look.color)) {
+            pen = Some((look.size, look.color));
+            writeln!(out, "{} w", fmt_real((look.size / 16.0).max(0.5)))?;
+            writeln!(out, "{} RG", rgb(look.color))?;
+        }
+        let under = look.underline.then_some(y - look.size * 0.12);
+        let through = look.strikethrough.then_some(y + look.size * 0.32);
+        for y in under.into_iter().chain(through) {
+            let (from, to, y) = (fmt_real(x), fmt_real(x + width), fmt_real(y));
+            writeln!(out, "{from} {y} m {to} {y} l S")?;
         }
     }
     writeln!(out, "Q")?;
-    Ok(emitted_text)
-}
-
-/// G2: per-line encoding hint that flows through write_edit_block.
-/// `WinAnsi` is the legacy Standard-14 path; `Cids` is the
-/// Identity-H path used when an embedded TrueType is in play.
-#[derive(Debug, Clone)]
-enum LineEncoding {
-    /// 1-byte-per-char WinAnsiEncoding bytes ready for
-    /// `(literal) Tj` emission.
-    WinAnsi(Vec<u8>),
-    /// 2-byte-per-glyph CID stream (big-endian) ready for
-    /// `<HEXSTRING> Tj` emission under Identity-H. Each CID is the
-    /// glyph index in the embedded TrueType — exactly what the writer
-    /// puts into /CIDToGIDMap /Identity / /Type0 /Encoding /Identity-H.
-    Cids(Vec<u8>),
-}
-
-/// G2: encode a single line of text into Identity-H CID bytes via the
-/// embedded font's cmap. Each codepoint is looked up in the cmap; on
-/// success the 2-byte CID (== glyph index) is appended big-endian.
-/// Codepoints with no glyph map are dropped (matches the WinAnsi
-/// behavior — silent drop beats ugly tofu boxes).
-///
-/// `face = None` (TTF parse failed) returns an empty vec — caller's
-/// emptiness check then skips this line.
-fn encode_cids(line: &str, face: Option<&ttf_parser::Face>) -> LineEncoding {
-    let Some(face) = face else {
-        return LineEncoding::Cids(Vec::new());
-    };
-    let mut out = Vec::with_capacity(line.len() * 2);
-    for c in line.chars() {
-        if let Some(gid) = face.glyph_index(c) {
-            // gid.0 is u16 — emit big-endian.
-            out.push((gid.0 >> 8) as u8);
-            out.push((gid.0 & 0xFF) as u8);
-        }
-    }
-    LineEncoding::Cids(out)
-}
-
-/// G2: compute the rendered width of a CID-encoded line in PDF points
-/// using the embedded font's hmtx advances. Width units in TTF are
-/// scaled to 1/1000 em (PDF convention) before multiplying by
-/// font_size.
-fn text_width_embedded(cids: &[u8], face: Option<&ttf_parser::Face>, font_size: f32) -> f32 {
-    let Some(face) = face else { return 0.0 };
-    let upem = face.units_per_em() as f32;
-    if upem <= 0.0 {
-        return 0.0;
-    }
-    let scale = 1000.0 / upem;
-    let mut units: u32 = 0;
-    let mut i = 0;
-    while i + 1 < cids.len() {
-        let gid = u16::from_be_bytes([cids[i], cids[i + 1]]);
-        if let Some(adv) = face.glyph_hor_advance(ttf_parser::GlyphId(gid)) {
-            units = units.saturating_add((adv as f32 * scale).round() as u32);
-        }
-        i += 2;
-    }
-    (units as f32) * font_size / 1000.0
-}
-
-/// G2: count how many CIDs in the line correspond to U+0020. Justify
-/// distributes extra width across spaces — Tw's space-glyph filter
-/// applies to the cmap-mapped glyph for U+0020 under Identity-H, so
-/// we mirror that match here.
-fn count_space_cids(cids: &[u8], face: Option<&ttf_parser::Face>) -> usize {
-    let Some(face) = face else { return 0 };
-    let space_gid = match face.glyph_index(' ') {
-        Some(g) => g.0,
-        None => return 0,
-    };
-    let mut n = 0;
-    let mut i = 0;
-    while i + 1 < cids.len() {
-        let gid = u16::from_be_bytes([cids[i], cids[i + 1]]);
-        if gid == space_gid {
-            n += 1;
-        }
-        i += 2;
-    }
-    n
+    writeln!(out, "Q")
 }
 
 /// Encode a Rust string to WinAnsiEncoding bytes. Characters outside
@@ -1157,7 +645,7 @@ fn count_space_cids(cids: &[u8], face: Option<&ttf_parser::Face>) -> usize {
 /// plus a Latin-1 upper range with a few extra glyphs (Euro sign,
 /// smart quotes) at positions 0x80-0x9F. We map the overlap with
 /// Unicode directly; everything outside is skipped.
-fn encode_winansi(s: &str) -> Vec<u8> {
+pub(super) fn encode_winansi(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for c in s.chars() {
         let cp = c as u32;
@@ -1503,27 +991,88 @@ fn text_width_helvetica(bytes: &[u8], font_size: f32) -> f32 {
 
 /// G1 extension: per-family AFM-based text width. Picks the right
 /// Adobe AFM width table for the resolved family (Helvetica / Times /
-/// Courier) and returns the rendered width in PDF points. Within each
-/// family, italic/oblique shares widths with regular (per Adobe AFM —
-/// Helvetica-Oblique and Times-Italic don't widen the glyph), and bold
-/// has its own slightly-wider widths only in the Times family
-/// (Helvetica-Bold matches Helvetica regular per AFM; Courier is
-/// uniform 600 monospace across all four variants).
-fn text_width(family: Family, bold: bool, _italic: bool, bytes: &[u8], font_size: f32) -> f32 {
-    let table: &[u16; 256] = match (family, bold) {
-        (Family::Helvetica, _) => &HELVETICA_WINANSI_WIDTHS,
-        (Family::Times, false) => &TIMES_ROMAN_WINANSI_WIDTHS,
-        (Family::Times, true) => &TIMES_BOLD_WINANSI_WIDTHS,
-        (Family::Courier, _) => &COURIER_WINANSI_WIDTHS,
+/// Courier) and returns the rendered width in PDF points. The oblique
+/// Helvetica fonts are as wide as the upright ones, the italic Times
+/// fonts are not, and Courier is 600 in all four.
+pub(super) fn text_width(family: Family, bold: bool, italic: bool, bytes: &[u8], font_size: f32) -> f32 {
+    let table: &[u16; 256] = match (family, bold, italic) {
+        (Family::Helvetica, false, _) => &HELVETICA_WINANSI_WIDTHS,
+        (Family::Helvetica, true, _) => &HELVETICA_BOLD_WINANSI_WIDTHS,
+        (Family::Times, false, false) => &TIMES_ROMAN_WINANSI_WIDTHS,
+        (Family::Times, true, false) => &TIMES_BOLD_WINANSI_WIDTHS,
+        (Family::Times, false, true) => &TIMES_ITALIC_WINANSI_WIDTHS,
+        (Family::Times, true, true) => &TIMES_BOLD_ITALIC_WINANSI_WIDTHS,
+        (Family::Courier, _, _) => &COURIER_WINANSI_WIDTHS,
     };
     let units: u32 = bytes.iter().map(|&b| table[b as usize] as u32).sum();
     (units as f32) * font_size / 1000.0
 }
 
+/// Helvetica-Bold and its oblique, in the same order.
+#[rustfmt::skip]
+const HELVETICA_BOLD_WINANSI_WIDTHS: [u16; 256] = [
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+    975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+    333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+    611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584, 350,
+    556, 350, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350,
+    350, 278, 278, 500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 350, 500, 667,
+    278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+    400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+    722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+    722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+    556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278,
+    611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
+];
+
+/// Times-Italic, in the same order.
+#[rustfmt::skip]
+const TIMES_ITALIC_WINANSI_WIDTHS: [u16; 256] = [
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    250, 333, 420, 500, 500, 833, 778, 214, 333, 333, 500, 675, 250, 333, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500,
+    920, 611, 611, 667, 722, 611, 611, 722, 722, 333, 444, 667, 556, 833, 667, 722,
+    611, 722, 611, 500, 556, 722, 611, 833, 611, 556, 556, 389, 278, 389, 422, 500,
+    333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444, 278, 722, 500, 500,
+    500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541, 350,
+    500, 350, 333, 500, 556, 889, 500, 500, 333, 1000, 500, 333, 944, 350, 556, 350,
+    350, 333, 333, 556, 556, 350, 500, 889, 333, 980, 389, 333, 667, 350, 389, 556,
+    250, 389, 500, 500, 500, 500, 275, 500, 333, 760, 276, 500, 675, 333, 760, 333,
+    400, 675, 300, 300, 333, 500, 523, 250, 333, 300, 310, 500, 750, 750, 750, 500,
+    611, 611, 611, 611, 611, 611, 889, 667, 611, 611, 611, 611, 333, 333, 333, 333,
+    722, 667, 722, 722, 722, 722, 722, 675, 722, 722, 722, 722, 722, 556, 611, 500,
+    500, 500, 500, 500, 500, 500, 667, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+    500, 500, 500, 500, 500, 500, 500, 675, 500, 500, 500, 500, 500, 444, 500, 444,
+];
+
+/// Times-BoldItalic, in the same order.
+#[rustfmt::skip]
+const TIMES_BOLD_ITALIC_WINANSI_WIDTHS: [u16; 256] = [
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    250, 389, 555, 500, 500, 833, 778, 278, 333, 333, 500, 570, 250, 333, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500,
+    832, 667, 667, 667, 722, 667, 667, 722, 778, 389, 500, 667, 611, 889, 722, 722,
+    611, 722, 667, 556, 611, 722, 667, 889, 667, 611, 611, 333, 278, 333, 570, 500,
+    333, 500, 500, 444, 500, 444, 333, 500, 556, 278, 278, 500, 278, 778, 556, 500,
+    500, 500, 389, 389, 278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570, 350,
+    500, 350, 333, 500, 500, 1000, 500, 500, 333, 1000, 556, 333, 944, 350, 611, 350,
+    350, 333, 333, 500, 500, 350, 500, 1000, 333, 1000, 389, 333, 722, 350, 389, 611,
+    250, 389, 500, 500, 500, 500, 220, 500, 333, 747, 266, 500, 606, 333, 747, 333,
+    400, 570, 300, 300, 333, 576, 500, 250, 333, 300, 300, 500, 750, 750, 750, 500,
+    667, 667, 667, 667, 667, 667, 944, 667, 667, 667, 667, 667, 389, 389, 389, 389,
+    722, 722, 722, 722, 722, 722, 722, 570, 722, 722, 722, 722, 722, 611, 611, 500,
+    500, 500, 500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+    500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 444, 500, 444,
+];
+
 /// Times-Roman AFM glyph widths in 1/1000 em. Same layout as the
-/// Helvetica table — indexed by WinAnsi byte. Used for Times-Roman
-/// AND Times-Italic edits (italic widths drift from roman by less
-/// than 5% per glyph in Adobe's AFM, well within alignment tolerance).
+/// Helvetica table — indexed by WinAnsi byte.
 const TIMES_ROMAN_WINANSI_WIDTHS: [u16; 256] = build_times_roman_widths();
 
 const fn build_times_roman_widths() -> [u16; 256] {
@@ -1959,7 +1508,6 @@ fn parse_color(spec: Option<&str>) -> Option<(f32, f32, f32)> {
 mod tests {
     use super::*;
     use crate::live::model::{Bbox, ParagraphEdit};
-    use lopdf::dictionary;
 
     fn edit_with_bbox(id: &str, x: f32, y: f32, w: f32, h: f32, bg: Option<&str>) -> ParagraphEdit {
         // Default new_text to empty so existing mask-only tests keep
@@ -1989,7 +1537,8 @@ mod tests {
             item_indices: vec![],
             item_original_texts: vec![],
             position_delta: None,
-            custom_font_id: None,
+            runs: vec![],
+            source_runs: vec![],
         }
     }
 
@@ -2126,30 +1675,55 @@ mod tests {
         assert!(s.contains("0 0 100 14 re"));
     }
 
-    #[test]
-    fn overlay_stream_v2_rejects_unencodable_replacement_text() {
-        let edit = edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "日本語");
-        let assignments = assign_font_resources(&[edit.clone()]);
-        let err = build_overlay_stream_v2(&[edit], &assignments)
-            .expect_err("v2 overlay must not emit mask-only output");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("cannot encode replacement text"),
-            "expected encoding failure, got: {msg}",
-        );
+    /// What the save draws for these edits, with these fonts installed.
+    fn drawn_with(
+        edits: &[ParagraphEdit],
+        installed: &dyn Fn() -> Vec<FontInfo>,
+    ) -> Result<(String, PageFaces)> {
+        let faces = choose_faces(edits, None, installed, Family::Helvetica)?;
+        Ok((String::from_utf8(draw_edits(edits, &faces)).expect("ASCII"), faces))
+    }
+
+    fn drawn(edits: &[ParagraphEdit]) -> (String, PageFaces) {
+        drawn_with(edits, &Vec::new).expect("every letter has a font")
+    }
+
+    fn noto_installed() -> Vec<FontInfo> {
+        vec![FontInfo {
+            id: "system:test".into(),
+            name: "Noto Sans".into(),
+            family: "Noto Sans".into(),
+            style: "Regular".into(),
+            file_name: "NotoSans-Regular.ttf".into(),
+            path: concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/fonts/NotoSans-Regular.ttf").into(),
+            source: "system".into(),
+            ps_name: "NotoSans-Regular".into(),
+        }]
     }
 
     #[test]
-    fn overlay_stream_v2_allows_delete_mask_without_text() {
-        let edit = edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "");
-        let assignments = assign_font_resources(&[edit.clone()]);
-        let stream = build_overlay_stream_v2(&[edit], &assignments).expect("delete mask");
-        let s = std::str::from_utf8(&stream).expect("ASCII output");
-        assert!(s.contains("0 0 100 14 re"));
-        assert!(
-            !s.contains("BT\n"),
-            "delete should mask without drawing text: {s}"
-        );
+    fn an_unknown_font_becomes_the_chosen_fallback() {
+        let faces = |family: &str| {
+            let mut edit = edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "Hello");
+            edit.font_family = Some(family.into());
+            choose_faces(&[edit], None, &Vec::new, Family::Times).expect("plain letters").built_in
+        };
+        assert!(faces("Frutiger").values().all(|name| name.starts_with("Times")));
+        // A font that is known to have no serifs stays without them.
+        assert!(faces("Verdana").values().all(|name| name.starts_with("Helvetica")));
+    }
+
+    #[test]
+    fn a_letter_without_a_font_stops_the_save_by_name() {
+        let edit = edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "\u{65e5}\u{672c}");
+        let err = drawn_with(&[edit], &Vec::new).expect_err("nothing can draw this");
+        assert!(err.to_string().contains("no font can draw U+65E5 U+672C in paragraph p1"), "{err}");
+    }
+
+    #[test]
+    fn deleted_text_is_covered_without_drawing() {
+        let (s, _) = drawn(&[edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "")]);
+        assert!(s.contains("0 0 100 14 re") && !s.contains("BT\n"), "{s}");
     }
 
     #[test]
@@ -2398,26 +1972,17 @@ mod tests {
     }
 
     #[test]
-    fn overlay_text_draw_is_clipped_to_paragraph_bbox() {
-        let mut edit = edit_with_text("p1", 10.0, 20.0, 30.0, 12.0, "Huge");
-        edit.font_size = 72.0;
-        let (stream, _) = build_overlay_stream(&[edit], "Ovl0");
-        let s = std::str::from_utf8(&stream).expect("ASCII");
-        assert_eq!(
-            s.matches("10 20 30 12 re").count(),
-            2,
-            "mask rect and text clip rect should both use the paragraph bbox: {s}",
-        );
-        let clip_idx = s
-            .find("\nW\nn\n")
-            .expect("text block should install a clip path");
-        let text_idx = s
-            .find("\nBT\n")
-            .expect("text block should begin after clip path");
-        assert!(
-            clip_idx < text_idx,
-            "clip path must be installed before drawing text: {s}"
-        );
+    fn the_clip_is_the_box_and_grows_for_text_that_needs_more() {
+        let small = edit_with_text("p1", 10.0, 20.0, 90.0, 16.0, "Hi");
+        let (s, _) = drawn(std::slice::from_ref(&small));
+        assert_eq!(s.matches("10 20 90 16 re").count(), 2, "cover and clip are the box: {s}");
+        assert!(s.find("\nW\nn\n").expect("clip") < s.find("\nBT\n").expect("text"), "{s}");
+
+        let huge = ParagraphEdit { font_size: 72.0, ..small };
+        let (s, _) = drawn(&[huge]);
+        assert_eq!(s.matches("10 20 90 16 re").count(), 1, "only the cover: {s}");
+        // "Hi" at 72 is 68 wide and 72 high, and letters hang below the line.
+        assert!(s.contains("10 -57.6 90 93.6 re"), "{s}");
     }
 
     #[test]
@@ -2441,7 +2006,7 @@ mod tests {
             "source mask should use original glyph bbox, not grown draw bbox: {s}",
         );
         assert!(
-            s.contains("170 -70 120 52 re"),
+            s.contains("170 -75.2 "),
             "text clip should move with destination bbox: {s}",
         );
         assert!(
@@ -2453,29 +2018,14 @@ mod tests {
     // ── G3 font-variant tests ──────────────────────────────────────
 
     #[test]
-    fn standard14_basefont_picks_helvetica_variants() {
-        let mut e = edit_with_text("p", 0.0, 0.0, 100.0, 14.0, "x");
-        e.bold = false;
-        e.italic = false;
-        assert_eq!(standard14_basefont_for_edit(&e), "Helvetica");
-        e.bold = true;
-        e.italic = false;
-        assert_eq!(standard14_basefont_for_edit(&e), "Helvetica-Bold");
-        e.bold = false;
-        e.italic = true;
-        assert_eq!(standard14_basefont_for_edit(&e), "Helvetica-Oblique");
-        e.bold = true;
-        e.italic = true;
-        assert_eq!(standard14_basefont_for_edit(&e), "Helvetica-BoldOblique");
-    }
-
-    #[test]
     fn resolve_family_picks_times_for_serif_strings() {
-        assert_eq!(resolve_family(Some("Times New Roman")), Family::Times);
-        assert_eq!(resolve_family(Some("times")), Family::Times);
-        assert_eq!(resolve_family(Some("Georgia")), Family::Times);
-        assert_eq!(resolve_family(Some("'Times', serif")), Family::Times);
-        assert_eq!(resolve_family(Some("Cambria")), Family::Times);
+        for name in ["Times New Roman", "times", "Georgia", "'Times', serif", "Cambria", "serif"] {
+            assert_eq!(resolve_family(Some(name)), Family::Times, "{name}");
+        }
+        // The end of the list says nothing about the first font.
+        for name in ["'Noto Sans', Helvetica, sans-serif", "sans-serif", "Lucida Sans", "'Arial', serif"] {
+            assert_eq!(resolve_family(Some(name)), Family::Helvetica, "{name}");
+        }
     }
 
     #[test]
@@ -2498,42 +2048,6 @@ mod tests {
     }
 
     #[test]
-    fn standard14_basefont_picks_times_variants() {
-        let mut e = edit_with_text("p", 0.0, 0.0, 100.0, 14.0, "x");
-        e.font_family = Some("Times New Roman".into());
-        e.bold = false;
-        e.italic = false;
-        assert_eq!(standard14_basefont_for_edit(&e), "Times-Roman");
-        e.bold = true;
-        e.italic = false;
-        assert_eq!(standard14_basefont_for_edit(&e), "Times-Bold");
-        e.bold = false;
-        e.italic = true;
-        assert_eq!(standard14_basefont_for_edit(&e), "Times-Italic");
-        e.bold = true;
-        e.italic = true;
-        assert_eq!(standard14_basefont_for_edit(&e), "Times-BoldItalic");
-    }
-
-    #[test]
-    fn standard14_basefont_picks_courier_variants() {
-        let mut e = edit_with_text("p", 0.0, 0.0, 100.0, 14.0, "x");
-        e.font_family = Some("Consolas".into());
-        e.bold = false;
-        e.italic = false;
-        assert_eq!(standard14_basefont_for_edit(&e), "Courier");
-        e.bold = true;
-        e.italic = false;
-        assert_eq!(standard14_basefont_for_edit(&e), "Courier-Bold");
-        e.bold = false;
-        e.italic = true;
-        assert_eq!(standard14_basefont_for_edit(&e), "Courier-Oblique");
-        e.bold = true;
-        e.italic = true;
-        assert_eq!(standard14_basefont_for_edit(&e), "Courier-BoldOblique");
-    }
-
-    #[test]
     fn text_width_uses_correct_per_family_table() {
         // 'A' 12pt:
         //   Helvetica regular: 667 × 12 / 1000 = 8.004
@@ -2543,6 +2057,9 @@ mod tests {
         let helv = text_width(Family::Helvetica, false, false, b"A", 12.0);
         let timesr = text_width(Family::Times, false, false, b"A", 12.0);
         let timesb = text_width(Family::Times, true, false, b"A", 12.0);
+        // A bold word is wider, so the text after it has to start later.
+        assert!((text_width(Family::Helvetica, true, false, b"special", 11.0) - 37.301).abs() < 0.2);
+        assert!((text_width(Family::Times, false, true, b"m", 10.0) - 7.22).abs() < 1e-3);
         let cour = text_width(Family::Courier, false, false, b"A", 12.0);
         assert!((helv - 8.004).abs() < 1e-3, "helv 'A' got {helv}");
         assert!(
@@ -2570,246 +2087,103 @@ mod tests {
 
     // ── G2 bake-side embedded-font integration tests ───────────
 
-    fn load_test_ttf() -> Vec<u8> {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("scripts")
-            .join("fonts")
-            .join("NotoSans-Regular.ttf");
-        std::fs::read(&path).expect("NotoSans-Regular.ttf is checked into scripts/fonts/")
-    }
-
     #[test]
-    fn assign_routes_custom_font_id_through_embedded_path() {
-        let mut e = edit_with_text("p", 0.0, 0.0, 100.0, 14.0, "Hello");
-        e.font_family = Some("Open Sans".into());
-        e.custom_font_id = Some("opensans-regular".into());
-
-        let mut embedded = HashMap::new();
-        embedded.insert(
-            "opensans-regular".to_string(),
-            EmbeddedFont {
-                bytes: load_test_ttf(),
-                postscript_name: "OpenSans-Regular".into(),
-                bold: false,
-                italic: false,
-            },
-        );
-        let assignments = assign_font_resources_with_embedded(&[e], &embedded);
-        assert_eq!(assignments.per_edit_resource.len(), 1);
-        assert!(
-            assignments.per_edit_resource[0].starts_with("Cu"),
-            "embedded edits use /CuN resource: {:?}",
-            assignments.per_edit_resource[0],
-        );
-        assert!(matches!(
-            assignments.per_edit_kind[0],
-            EditFontKind::Embedded { .. }
-        ));
-        assert_eq!(assignments.embedded_to_resource.len(), 1);
-        assert_eq!(assignments.basefont_to_resource.len(), 0);
-    }
-
-    #[test]
-    fn assign_falls_back_to_standard14_when_payload_missing() {
-        // custom_font_id set but EditModel.embedded_fonts doesn't carry
-        // the matching key — must NOT panic, must fall through to
-        // Standard 14 so the edit still bakes (just substituted).
-        let mut e = edit_with_text("p", 0.0, 0.0, 100.0, 14.0, "Hi");
-        e.custom_font_id = Some("missing-font-id".into());
-        let assignments = assign_font_resources_with_embedded(&[e], &HashMap::new());
-        assert!(matches!(
-            assignments.per_edit_kind[0],
-            EditFontKind::Standard14 { .. }
-        ));
-        assert!(assignments.per_edit_resource[0].starts_with("Ovl"));
-    }
-
-    #[test]
-    fn embedded_overlay_emits_hex_cid_strings_not_literals() {
+    fn an_installed_font_is_embedded_and_drawn_by_glyph_number() {
         let mut e = edit_with_text("p1", 50.0, 700.0, 200.0, 14.0, "Hi");
-        e.font_size = 12.0;
-        e.font_family = Some("Open Sans".into());
-        e.custom_font_id = Some("opensans-regular".into());
-
-        let mut embedded = HashMap::new();
-        embedded.insert(
-            "opensans-regular".to_string(),
-            EmbeddedFont {
-                bytes: load_test_ttf(),
-                postscript_name: "OpenSans-Regular".into(),
-                bold: false,
-                italic: false,
-            },
-        );
-        let assignments = assign_font_resources_with_embedded(&[e.clone()], &embedded);
-        let stream = build_overlay_stream_v2(&[e], &assignments).expect("overlay stream");
-        let s = std::str::from_utf8(&stream).expect("ASCII content stream");
-        // Embedded path must emit `<HEX> Tj`, NOT `(literal) Tj`.
-        assert!(
-            s.contains("> Tj"),
-            "embedded encoding: hex string close > Tj expected: {s}",
-        );
-        assert!(
-            !s.contains("(Hi) Tj"),
-            "embedded edit must NOT emit literal-string Tj: {s}",
-        );
-        // Resource name reference uses the assigned /CuN.
-        let cu_resource = &assignments.per_edit_resource[0];
-        assert!(s.contains(&format!("/{} ", cu_resource)));
+        e.font_family = Some("Noto Sans".into());
+        let (s, faces) = drawn_with(&[e], &noto_installed).expect("drawn");
+        assert!(s.contains("/Cu0 12 Tf") && s.contains("> Tj") && !s.contains("(Hi)"), "{s}");
+        assert!(faces.embedded["Cu0"].bytes.len() < 20_000, "only its own letters");
+        assert!(faces.built_in.is_empty());
     }
 
     #[test]
-    fn embedded_text_width_uses_ttf_hmtx_not_helvetica_afm() {
-        let ttf = load_test_ttf();
-        let face = ttf_parser::Face::parse(&ttf, 0).unwrap();
-        // Encode "A" via cmap, then measure via text_width_embedded.
-        // Compare against Helvetica AFM 'A' width (8.004 at 12pt).
-        // Expect a different number — confirms we used the TTF.
-        let line = encode_cids("A", Some(&face));
-        let cids = match &line {
-            LineEncoding::Cids(c) => c.clone(),
-            _ => panic!("expected CIDs"),
-        };
-        assert_eq!(cids.len(), 2, "single 'A' → 2-byte CID");
-        let w_embed = text_width_embedded(&cids, Some(&face), 12.0);
-        let w_helv = text_width(Family::Helvetica, false, false, b"A", 12.0);
-        assert!(w_embed > 0.0, "embedded width must be positive");
-        assert!(
-            (w_embed - w_helv).abs() > 0.001,
-            "embedded width should differ from Helvetica AFM (helv={w_helv}, embed={w_embed})"
-        );
+    fn one_missing_letter_borrows_a_font_and_the_rest_stays() {
+        let e = edit_with_text("p1", 50.0, 700.0, 300.0, 14.0, "Pan \u{141}ukasz wraca");
+        let arial = || vec![FontInfo { family: "Arial".into(), ..noto_installed().remove(0) }];
+        let (s, _) = drawn_with(&[e], &arial).expect("drawn");
+        let order: Vec<usize> =
+            ["(Pan ) Tj", "/Cu0 12 Tf", "> Tj", "/Ovl0 12 Tf\n1 0 0 1", "(ukasz wraca) Tj"]
+                .iter()
+                .map(|part| s.rfind(part).unwrap_or_else(|| panic!("{part} in {s}")))
+                .collect();
+        assert!(order.is_sorted(), "{s}");
+        let x: Vec<f32> = extract_tms(&s).iter().map(|(x, _)| *x).collect();
+        let first = text_width(Family::Helvetica, false, false, b"Pan ", 12.0);
+        assert!((x[1] - x[0] - first).abs() < 0.01 && x[2] > x[1] + 5.0, "{x:?}");
+    }
+
+    fn run(text: &str) -> crate::live::StyledRun {
+        crate::live::StyledRun { text: text.into(), ..Default::default() }
     }
 
     #[test]
-    fn embedded_cids_drop_unmappable_codepoints_silently() {
-        // Stub TTF face: any glyph_index lookup that fails produces no CID.
-        // We exercise this by passing a face and a string that contains a
-        // codepoint the font doesn't carry — emoji is the safe choice.
-        let ttf = load_test_ttf();
-        let face = ttf_parser::Face::parse(&ttf, 0).unwrap();
-        let line = encode_cids("A\u{1F389}B", Some(&face));
-        let cids = match line {
-            LineEncoding::Cids(c) => c,
-            _ => panic!("expected CIDs"),
+    fn each_run_keeps_its_own_look() {
+        use crate::live::StyledRun;
+        let mut e = edit_with_text("p1", 50.0, 700.0, 300.0, 24.0, "One two three");
+        e.font_family = Some("Helvetica".into());
+        e.runs = vec![
+            run("One "),
+            StyledRun { bold: Some(true), underline: Some(true), ..run("two") },
+            StyledRun { italic: Some(true), color: Some("#ff0000".into()), font_size: Some(20.0), ..run(" three") },
+        ];
+        let (s, faces) = drawn(&[e]);
+        let font = |name: &str| {
+            let found = faces.built_in.iter().find(|(_, base)| *base == name);
+            found.unwrap_or_else(|| panic!("{name}: {:?}", faces.built_in)).0.clone()
         };
-        // 'A' + 'B' map; the emoji (likely) doesn't. If it DOES (some
-        // builds of NotoSans include emoji ranges), we'd see 3 glyphs;
-        // otherwise 2. The invariant is just "no panic" — both are fine.
-        assert!(
-            cids.len() == 4 || cids.len() == 6,
-            "got {} cid bytes",
-            cids.len()
-        );
+        for part in [
+            format!("/{} 12 Tf", font("Helvetica")),
+            format!("/{} 12 Tf", font("Helvetica-Bold")),
+            format!("/{} 20 Tf\n1 0 0 rg", font("Helvetica-Oblique")),
+        ] {
+            assert!(s.contains(&part), "{part} in {s}");
+        }
+        assert_eq!(s.matches(" l S").count(), 1, "only the second run is underlined: {s}");
+        // One baseline, a font size of the largest letter below the top.
+        assert!(extract_tms(&s).iter().all(|(_, y)| *y == 704.0), "{s}");
+    }
+
+    #[test]
+    fn runs_break_at_spaces_and_lines_keep_their_distance() {
+        let mut e = edit_with_text("p1", 0.0, 700.0, 60.0, 30.0, "One two three four");
+        e.runs = vec![run("One two "), crate::live::StyledRun { bold: Some(true), ..run("three four") }];
+        let (s, _) = drawn(&[e]);
+        for part in ["(One two) Tj", "(three four) Tj"] {
+            assert!(s.contains(part), "{part} in {s}");
+        }
+        let y: Vec<f32> = extract_tms(&s).iter().map(|(_, y)| *y).collect();
+        assert_eq!(y, [718.0, 703.6]);
+    }
+
+    #[test]
+    fn a_missing_bold_is_imitated_with_the_right_font() {
+        let mut e = edit_with_text("p1", 0.0, 700.0, 200.0, 14.0, "Bold");
+        (e.font_family, e.bold, e.italic) = (Some("Noto Sans".into()), true, true);
+        let (s, _) = drawn_with(&[e], &noto_installed).expect("drawn");
+        assert!(s.contains("0 0 0 RG 0.4 w 2 Tr") && s.contains("1 0 0.21 1 0 702 Tm"), "{s}");
     }
 
     #[test]
     fn align_right_in_times_uses_times_widths_not_helvetica() {
-        // Right-aligning "Hello" 12pt in a 200-wide bbox under Times-Roman:
-        //   Times-Roman Hello width = (722+444+278+278+500-? ...)
-        //     Let's compute: H=722 e=444 l=278 l=278 o=500  → 2222 / 1000 * 12 = 26.664
-        //   Helvetica Hello width = ~25.336 (8 less)
-        // Pre-fix: bake used Helvetica widths regardless of edit family,
-        // so right-aligned Times text would be ~1.3pt too far right.
-        // Post-fix: Times widths drive the offset.
         let mut edit = edit_with_text("p1", 50.0, 700.0, 200.0, 14.0, "Hello");
         edit.font_family = Some("Times New Roman".into());
-        edit.font_size = 12.0;
         edit.align = Some(TextAlign::Right);
-        let times_w = text_width(Family::Times, false, false, b"Hello", 12.0);
-        let expected_x = 50.0 + (200.0 - times_w);
-
-        let assignments = assign_font_resources(&[edit.clone()]);
-        let stream = build_overlay_stream_v2(&[edit], &assignments).expect("overlay stream");
-        let s = std::str::from_utf8(&stream).expect("ASCII");
-        let tms = extract_tms(s);
-        assert_eq!(tms.len(), 1);
-        assert!(
-            (tms[0].0 - expected_x).abs() < 1e-2,
-            "right-align in Times: expected baseline_x≈{expected_x:.3}, got {:.3}",
-            tms[0].0,
-        );
+        let width = text_width(Family::Times, false, false, b"Hello", 12.0);
+        let (s, _) = drawn(&[edit]);
+        let x = extract_tms(&s)[0].0;
+        assert!((x - (250.0 - width)).abs() < 1e-2, "got {x}: {s}");
     }
 
     #[test]
-    fn assign_font_resources_dedupes_repeated_variants() {
-        // Three edits — two regular Helvetica + one Helvetica-Bold.
-        // Only TWO resource names should be assigned.
-        let mut e1 = edit_with_text("p1", 0.0, 0.0, 50.0, 14.0, "a");
-        let mut e2 = edit_with_text("p2", 0.0, 0.0, 50.0, 14.0, "b");
-        let mut e3 = edit_with_text("p3", 0.0, 0.0, 50.0, 14.0, "c");
-        e1.bold = false;
-        e2.bold = false;
-        e3.bold = true;
-        let assignments = assign_font_resources(&[e1, e2, e3]);
-        assert_eq!(assignments.basefont_to_resource.len(), 2);
-        assert_eq!(
-            assignments.per_edit_resource[0], assignments.per_edit_resource[1],
-            "two regular edits should share a resource",
-        );
-        assert_ne!(
-            assignments.per_edit_resource[0], assignments.per_edit_resource[2],
-            "regular ≠ bold resource",
-        );
-    }
-
-    #[test]
-    fn bake_emits_distinct_font_resources_for_bold_and_regular() {
-        // Build a minimal page with two paragraphs — one bold, one
-        // regular — and verify the IncrementalPatch carries both
-        // BaseFont names.
-        use crate::live::model::{EditModel, PageEdits};
-        let mut regular = edit_with_text("p1", 50.0, 700.0, 200.0, 14.0, "Plain");
-        let mut bold = edit_with_text("p2", 50.0, 660.0, 200.0, 14.0, "Bold");
-        regular.bold = false;
-        bold.bold = true;
-        let mut pages = std::collections::HashMap::new();
-        pages.insert(
-            0,
-            PageEdits {
-                paragraphs: vec![regular, bold],
-            },
-        );
-        let model = EditModel {
-            source_hash: String::new(),
-            pages,
-            version: 1,
-            embedded_fonts: Default::default(),
-        };
-
-        // Use the simplest hand-rolled PDF; bake_edit_model will fail
-        // on this, but assign_font_resources is what we want to assert.
-        // Mirror the logic without going through write_incremental:
-        let edits = &model.pages[&0].paragraphs;
-        let assignments = assign_font_resources(edits);
-        let basefonts: Vec<&String> = assignments.basefont_to_resource.keys().collect();
-        assert!(
-            basefonts.iter().any(|f| f.as_str() == "Helvetica"),
-            "regular edit needs /Helvetica: {basefonts:?}",
-        );
-        assert!(
-            basefonts.iter().any(|f| f.as_str() == "Helvetica-Bold"),
-            "bold edit needs /Helvetica-Bold: {basefonts:?}",
-        );
-    }
-
-    #[test]
-    fn overlay_stream_v2_references_per_edit_resource_name() {
-        // Single bold edit — overlay stream's Tf operator must
-        // reference the resource name assigned to /Helvetica-Bold,
-        // not a hardcoded /Ovl0.
-        let mut bold = edit_with_text("p1", 50.0, 700.0, 200.0, 14.0, "Bold text");
-        bold.bold = true;
-        let assignments = assign_font_resources(&[bold.clone()]);
-        let stream = build_overlay_stream_v2(&[bold], &assignments).expect("overlay stream");
-        let s = std::str::from_utf8(&stream).expect("ASCII");
-        let bold_resource = &assignments.basefont_to_resource["Helvetica-Bold"];
-        assert!(
-            s.contains(&format!("/{} ", bold_resource)),
-            "Tf should reference the resource bound to Helvetica-Bold ({}): {}",
-            bold_resource,
-            s
-        );
+    fn edits_share_a_font_only_when_it_is_the_same() {
+        let plain = edit_with_text("p1", 0.0, 0.0, 50.0, 14.0, "a");
+        let bold = ParagraphEdit { bold: true, ..plain.clone() };
+        let (s, faces) = drawn(&[plain.clone(), plain, bold]);
+        let mut used: Vec<&str> = faces.built_in.values().map(String::as_str).collect();
+        used.sort_unstable();
+        assert_eq!(used, ["Helvetica", "Helvetica-Bold"]);
+        assert_eq!((s.matches("/Ovl0 ").count(), s.matches("/Ovl1 ").count()), (2, 1), "{s}");
     }
 
     #[test]
@@ -2838,9 +2212,8 @@ mod tests {
     fn substitution_recorded_for_unknown_family() {
         let mut e = edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "Hello");
         e.font_family = Some("Calibri".into());
-        let empty = HashMap::new();
         let (_, events) =
-            fallback::capture(|| assign_font_resources_with_embedded(&[e], &empty));
+            fallback::capture(|| drawn(&[e]));
         let subs: Vec<_> = events
             .iter()
             .filter(|ev| ev.area == "font.substituted")
@@ -2853,33 +2226,16 @@ mod tests {
 
     #[test]
     fn no_substitution_recorded_for_faithful_families() {
-        let empty = HashMap::new();
         for family in [None, Some("Helvetica"), Some("Times New Roman"), Some("Courier New"), Some("")] {
             let mut e = edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "Hello");
             e.font_family = family.map(str::to_string);
             let (_, events) =
-                fallback::capture(|| assign_font_resources_with_embedded(&[e], &empty));
+                fallback::capture(|| drawn(&[e]));
             assert!(
                 events.is_empty(),
                 "family {family:?} is faithful/default — no event expected, got {events:?}"
             );
         }
-    }
-
-    #[test]
-    fn missing_embed_payload_recorded() {
-        let mut e = edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "Hello");
-        e.custom_font_id = Some("opensans-regular".into());
-        let empty = HashMap::new();
-        let (_, events) =
-            fallback::capture(|| assign_font_resources_with_embedded(&[e], &empty));
-        assert!(
-            events
-                .iter()
-                .any(|ev| ev.area == "font.embed_payload_missing"
-                    && ev.detail.contains("opensans-regular")),
-            "expected font.embed_payload_missing: {events:?}"
-        );
     }
 
     #[test]
@@ -2891,10 +2247,9 @@ mod tests {
         // family even when font_family arrives as a quoted CSS stack
         // (whose own leading quote used to poison the capture).
         let mut e = edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "Hello");
-        e.font_family = Some("'Verdanq', -apple-system, 'Segoe UI', sans-serif-ish".into());
-        let empty = HashMap::new();
+        e.font_family = Some("'Verdanq', -apple-system, 'Segoe UI', Helvetica, sans-serif".into());
         let (_, events) =
-            fallback::capture(|| assign_font_resources_with_embedded(&[e], &empty));
+            fallback::capture(|| drawn(&[e]));
         let sub = events
             .iter()
             .find(|ev| ev.area == "font.substituted")
@@ -2932,15 +2287,7 @@ mod tests {
         let mut e = edit_with_text("p1", 10.0, 700.0, 300.0, 20.0, "Plain ASCII text");
         e.background_color = Some("#FFFFFF".into());
         e.color = Some("#000000".into());
-        let empty = HashMap::new();
-        let (result, events) = fallback::capture(|| {
-            let assignments = assign_font_resources_with_embedded(
-                std::slice::from_ref(&e),
-                &empty,
-            );
-            build_overlay_stream_v2(std::slice::from_ref(&e), &assignments)
-        });
-        assert!(result.is_ok());
+        let (_, events) = fallback::capture(|| drawn(std::slice::from_ref(&e)));
         assert!(
             events.is_empty(),
             "clean edit must record nothing: {events:?}"
@@ -2953,15 +2300,7 @@ mod tests {
         // spaces → Tw fallback to left-aligned, recorded.
         let mut e = edit_with_text("p1", 10.0, 700.0, 500.0, 40.0, "NoSpacesInThisLine\nshort tail");
         e.align = Some(TextAlign::Justify);
-        let empty = HashMap::new();
-        let (result, events) = fallback::capture(|| {
-            let assignments = assign_font_resources_with_embedded(
-                std::slice::from_ref(&e),
-                &empty,
-            );
-            build_overlay_stream_v2(std::slice::from_ref(&e), &assignments)
-        });
-        assert!(result.is_ok());
+        let (_, events) = fallback::capture(|| drawn(std::slice::from_ref(&e)));
         assert!(
             events
                 .iter()
@@ -2972,14 +2311,10 @@ mod tests {
 
     #[test]
     fn unparseable_color_recorded_missing_color_silent() {
-        let empty = HashMap::new();
         // Present-but-garbage color records:
         let mut bad = edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "x");
         bad.background_color = Some("chartreuse-ish".into());
-        let (_, events) = fallback::capture(|| {
-            let a = assign_font_resources_with_embedded(std::slice::from_ref(&bad), &empty);
-            build_overlay_stream_v2(std::slice::from_ref(&bad), &a)
-        });
+        let (_, events) = fallback::capture(|| drawn(std::slice::from_ref(&bad)));
         assert!(
             events.iter().any(|ev| ev.area == "color.parse_failed_default"
                 && ev.detail.contains("chartreuse-ish")),
@@ -2987,70 +2322,129 @@ mod tests {
         );
         // Absent color is the designed default — silent:
         let none = edit_with_text("p2", 0.0, 0.0, 100.0, 14.0, "x");
-        let (_, events) = fallback::capture(|| {
-            let a = assign_font_resources_with_embedded(std::slice::from_ref(&none), &empty);
-            build_overlay_stream_v2(std::slice::from_ref(&none), &a)
-        });
+        let (_, events) = fallback::capture(|| drawn(std::slice::from_ref(&none)));
         assert!(
             events.is_empty(),
             "missing color must stay silent: {events:?}"
         );
     }
 
+    /// What a save does when the text cannot be changed in place: the old text is
+    /// removed, then the new text drawn.
+    fn drawn_over(bytes: &[u8], edit: &ParagraphEdit, rotation: Option<i32>) -> Vec<u8> {
+        let around = crate::commands::verify::StripBbox {
+            page_index: 0,
+            x: edit.bbox.x,
+            y: edit.bbox.y,
+            width: edit.bbox.width,
+            height: edit.bbox.height,
+            coord_space: Some("css".into()),
+            rotation,
+            precise: false,
+        };
+        let (bytes, removed, _) =
+            crate::commands::verify::strip_text_impl(bytes.to_vec(), vec![around]).expect("strip");
+        assert_eq!(removed, [1], "only the edited line goes");
+        let mut model = EditModel::default();
+        model.pages.insert(0, crate::live::PageEdits { paragraphs: vec![edit.clone()], rotation });
+        bake_edit_model(&bytes, &model).expect("bake").0
+    }
+
+    use crate::pdf_engine::redact_split::tests::{on_engine, page_with, text_of, with_pdfium};
+
     #[test]
-    fn media_box_height_resolves_indirect_reference() {
-        // pdfium's writer emits MediaBox as an indirect reference after
-        // content regeneration — the un-dereferenced lookup defaulted
-        // to 792pt and visually lost edited text on A4 pages.
-        let mut doc = Document::with_version("1.7");
-        let mb_id = doc.add_object(Object::Array(vec![
-            Object::Integer(0),
-            Object::Integer(0),
-            Object::Real(595.28),
-            Object::Real(841.89),
-        ]));
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "MediaBox" => Object::Reference(mb_id),
+    fn only_the_edited_line_is_replaced_and_its_font_stays() {
+        on_engine(|| {
+            with_pdfium(|_| ());
+            // Tails of the line above reach into the box around the second one.
+            let page = page_with(
+                "BT /F1 15 Tf 72 700 Td (Happy gypsy) Tj 0 -18 Td (Second) Tj 0 -18 Td (Third) Tj ET",
+            );
+            let mut edit = edit_with_text("p1", 70.0, 93.0, 60.0, 19.0, "New");
+            (edit.font_size, edit.font_family) = (15.0, Some("Helvetica, sans-serif".into()));
+            let out = drawn_over(&page, &edit, None);
+            let text = text_of(&out);
+            let mut words: Vec<&str> = text.split(' ').collect();
+            words.sort_unstable();
+            assert_eq!(words, ["Happy", "New", "Third", "gypsy"]);
+
+            // The only text in its font: pdfium takes the font off the page.
+            let page = page_with("BT /F1 15 Tf 72 682 Td (Second) Tj ET");
+            let out = drawn_over(&page, &edit, None);
+            assert_eq!(text_of(&out), "New");
+            let doc = Document::load_mem(&out).expect("load");
+            let fonts = crate::pdf_engine::form_unpack::page_resources(&doc, doc.get_pages()[&1])
+                .and_then(|r| r.get(b"Font").ok()?.as_dict().ok().cloned())
+                .expect("fonts");
+            let names: Vec<_> = fonts.iter().map(|(name, _)| String::from_utf8_lossy(name)).collect();
+            assert_eq!(names, ["F1"], "drawn with the font it had");
         });
-        let h = media_box_height(&doc, page_id).expect("height resolves through the reference");
-        assert!((h - 841.89).abs() < 0.01, "got {h}");
     }
 
     #[test]
-    fn media_box_height_accepts_integer_entries() {
-        // Integer-valued MediaBox ([0 0 612 792]) is common; as_f32 is
-        // Real-only in lopdf, so the old code returned None for it.
-        let mut doc = Document::with_version("1.7");
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "MediaBox" => Object::Array(vec![
-                Object::Integer(0),
-                Object::Integer(0),
-                Object::Integer(595),
-                Object::Integer(842),
-            ]),
+    fn new_text_lands_where_the_old_was_on_a_turned_page() {
+        on_engine(|| {
+            with_pdfium(|_| ());
+            let as_shown = [0, 90, 180, 270].map(|turned| (turned, None));
+            // Text that lies on its side or upside down on the page as shown.
+            let lying = [(0, Some(90)), (90, Some(0)), (270, Some(90))];
+            for (turned, rotation) in as_shown.into_iter().chain(lying) {
+                let with_content = |content: &str| {
+                    let mut doc = Document::load_mem(&page_with(content)).expect("load");
+                    let id = doc.get_pages()[&1];
+                    let page = doc.get_object_mut(id).expect("page").as_dict_mut().expect("dict");
+                    page.set("Rotate", turned);
+                    let cropped = [10, 20, 560, 720].map(lopdf::Object::Integer);
+                    page.set("CropBox", cropped.to_vec());
+                    let frame = PageFrame::turned(&doc, id, rotation).expect("frame");
+                    let mut out = Vec::new();
+                    doc.save_to(&mut out).expect("save");
+                    (out, frame)
+                };
+                let (_, frame) = with_content("");
+                let upright: Vec<String> = frame.to_page().iter().map(|n| n.to_string()).collect();
+                let (page, _) = with_content(&format!(
+                    "q {} cm BT /F1 15 Tf 72 400 Td (Old) Tj 0 -100 Td (Other) Tj ET Q",
+                    upright.join(" ")
+                ));
+                let y = frame.height as f32 - 400.0 - 15.0;
+                let mut edit = edit_with_text("p1", 72.0, y, 30.0, 15.0, "New");
+                edit.font_size = 15.0;
+                let out = drawn_over(&page, &edit, rotation);
+                let place = with_pdfium(|pdfium| {
+                    use pdfium_render::prelude::*;
+                    let doc = pdfium.load_pdf_from_byte_slice(&out, None).expect("load");
+                    let page = doc.pages().get(0).expect("page");
+                    let found = page.objects().iter().find_map(|object| {
+                        let text = object.as_text_object()?;
+                        let m = (text.text() == "New").then(|| text.matrix().ok())??;
+                        Some([m.a(), m.b(), m.c(), m.d(), m.e(), m.f()].map(f64::from))
+                    });
+                    found.expect("new text")
+                });
+                let shown = crate::pdf_engine::page_frame::then(place, frame.to_shown);
+                for (is, wanted) in shown.iter().zip([1.0, 0.0, 0.0, 1.0, 72.0, 400.0]) {
+                    assert!((is - wanted).abs() < 0.01, "turned {turned}: {shown:?}");
+                }
+            }
         });
-        let h = media_box_height(&doc, page_id).expect("integer entries accepted");
-        assert!((h - 842.0).abs() < 0.01, "got {h}");
     }
 
     #[test]
     fn page_height_parse_failure_recorded() {
         // Garbage bytes: read_page_heights fails → recorded; the bake
         // itself may also fail downstream — the EVENT is the contract.
-        let mut pages = HashMap::new();
+        let mut pages = std::collections::HashMap::new();
         pages.insert(
             0u32,
             crate::live::PageEdits {
                 paragraphs: vec![edit_with_text("p1", 0.0, 0.0, 100.0, 14.0, "x")],
+                ..Default::default()
             },
         );
         let model = EditModel {
-            source_hash: String::new(),
             pages,
-            version: 1,
-            embedded_fonts: HashMap::new(),
+            ..Default::default()
         };
         let (_, events) =
             fallback::capture(|| bake_edit_model(b"not a pdf at all", &model));

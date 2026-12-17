@@ -755,8 +755,9 @@ function VerifyRow({ idx, r }: { idx: number; r: VerifyResult }) {
       </div>
       <div style={{ fontSize: 10, color: 'var(--text-secondary)', marginBottom: 4 }}>{r.message}</div>
       <div style={{ display: 'flex', gap: 8, fontSize: 9, flexWrap: 'wrap' }}>
-        <Check label="Crypto" ok={r.signatureValid} />
-        <Check label="Not modified" ok={r.documentUnmodified} />
+        <Check label="Signature" ok={r.signatureValid} />
+        <Check label="Signed part unchanged" ok={r.documentUnmodified} />
+        <Check label="Nothing added since" ok={r.coversWholeFile} />
         <Check label="Cert in validity" ok={r.certValidNow} />
       </div>
       {r.subject && (
