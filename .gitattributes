@@ -1,0 +1,3 @@
+# Some of the small sample PDFs look like text to Git. Changing their line
+# endings on Windows breaks them.
+*.pdf binary
